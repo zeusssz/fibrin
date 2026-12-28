@@ -1,0 +1,690 @@
+namespace fibrin
+
+@derive(Copy, std.Show)
+pub enum FlowBlockKind {
+    Entry
+    Basic
+    Statement
+    Branch
+    LoopHeader
+    Then
+    Else
+    Merge
+    Exit
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum FlowEdgeKind {
+    Normal
+    True
+    False
+    Back
+}
+
+@derive(Copy)
+pub struct FlowBlock {
+    pub id: u64
+    pub kind: FlowBlockKind
+    pub syntax_node: u64
+}
+
+@derive(Copy)
+pub struct FlowEdge {
+    pub from: u64
+    pub to: u64
+    pub kind: FlowEdgeKind
+}
+
+pub struct FlowGraph {
+    pub function: u64
+    pub conditional: u64
+    pub blocks: Vec<FlowBlock>
+    pub edges: Vec<FlowEdge>
+    pub eligible: bool
+    pub reason: str
+}
+
+priv fn cfg_block(id: u64, kind: FlowBlockKind, syntax_node: u64) -> FlowBlock {
+    FlowBlock { id, kind, syntax_node }
+}
+
+priv fn cfg_fallback(ast: Ast, function: u64, reason: str) -> FlowGraph {
+    let body = for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Block { break child }
+    } else { function }
+    FlowGraph {
+        function,
+        conditional: std.u64.MAX,
+        blocks: [
+            cfg_block(0, .Entry, function),
+            cfg_block(1, .Basic, body),
+            cfg_block(2, .Exit, function),
+        ],
+        edges: [
+            FlowEdge { from: 0, to: 1, kind: .Normal },
+            FlowEdge { from: 1, to: 2, kind: .Normal },
+        ],
+        eligible: false,
+        reason: reason.clone(),
+    }
+}
+
+priv fn cfg_is_bool_param(ast: Ast, function: u64, name: str) -> bool {
+    for child in ast.nodes[function].children {
+        let parameter = ast.nodes[child]
+        if !(parameter.kind is .Parameter) || parameter.name != name { continue }
+        for type_id in parameter.children {
+            let ty = ast.nodes[type_id]
+            if ty.kind is .Type && ty.name == "bool" { return true }
+        }
+    }
+    false
+}
+
+priv fn cfg_is_bool_condition(ast: Ast, function: u64, node_id: u64) -> bool {
+    let node = ast.nodes[node_id]
+    if node.kind is .Boolean { return true }
+    if cfg_is_grouping_tuple(ast, node_id) {
+        return cfg_is_bool_condition(ast, function, node.children[0])
+    }
+    if node.kind is .Name { return cfg_is_bool_param(ast, function, node.name) }
+    node.kind is .Binary && node.children.len() == 2 &&
+        (node.op == "==" || node.op == "!=" || node.op == "<" ||
+            node.op == ">" || node.op == "<=" || node.op == ">=") &&
+        cfg_is_integer_expression(
+            ast, function, cfg_function_body(ast, function), node.children[0],
+        ) &&
+        cfg_is_integer_expression(
+            ast, function, cfg_function_body(ast, function), node.children[1],
+        )
+}
+
+priv fn cfg_is_grouping_tuple(ast: Ast, node_id: u64) -> bool {
+    let node = ast.nodes[node_id]
+    node.kind is .Tuple && node.children.len() == 1 &&
+        !ast.source[node.span.lo..node.span.hi].contains(",")
+}
+
+priv fn cfg_function_body(ast: Ast, function: u64) -> u64 {
+    for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Block { return child }
+    }
+    function
+}
+
+priv fn cfg_is_integer_type(name: str) -> bool {
+    name == "u8" || name == "u16" || name == "u32" || name == "u64" ||
+        name == "i8" || name == "i16" || name == "i32" || name == "i64"
+}
+
+priv fn cfg_is_integer_name(ast: Ast, function: u64, body: u64, name: str) -> bool {
+    for child in ast.nodes[function].children {
+        let parameter = ast.nodes[child]
+        if !(parameter.kind is .Parameter) || parameter.name != name { continue }
+        for type_id in parameter.children {
+            if ast.nodes[type_id].kind is .Type && cfg_is_integer_type(ast.nodes[type_id].name) {
+                return true
+            }
+        }
+    }
+    for child in ast.nodes[body].children {
+        let declaration = ast.nodes[child]
+        if !(declaration.kind is .Let) || declaration.name != name { continue }
+        for type_id in declaration.children {
+            if ast.nodes[type_id].kind is .Type &&
+                cfg_is_integer_type(ast.nodes[type_id].name)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cfg_is_mutable_integer(ast: Ast, body: u64, name: str) -> bool {
+    for child in ast.nodes[body].children {
+        let declaration = ast.nodes[child]
+        if !(declaration.kind is .Let) || declaration.name != name
+        { continue }
+        for type_id in declaration.children {
+            if ast.nodes[type_id].kind is .Type &&
+                cfg_is_integer_type(ast.nodes[type_id].name)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cfg_is_integer_expression(
+    ast: Ast,
+    function: u64,
+    body: u64,
+    node_id: u64,
+) -> bool {
+    let node = ast.nodes[node_id]
+    if cfg_is_grouping_tuple(ast, node_id) {
+        return cfg_is_integer_expression(ast, function, body, node.children[0])
+    }
+    if node.kind is .Number {
+        if node.name.starts_with("0x") || node.name.starts_with("0X") { return true }
+        return !node.name.contains(".") && !node.name.contains("e") &&
+            !node.name.contains("E")
+    }
+    if node.kind is .Name {
+        return cfg_is_integer_name(ast, function, body, node.name)
+    }
+    if node.kind is .Binary && node.children.len() == 2 &&
+        (node.op == "+" || node.op == "-" || node.op == "*" || node.op == "^" ||
+            node.op == "%")
+    {
+        return cfg_is_integer_expression(ast, function, body, node.children[0]) &&
+            cfg_is_integer_expression(ast, function, body, node.children[1])
+    }
+    false
+}
+
+priv fn cfg_add_expression(
+    ast: Ast,
+    function: u64,
+    body: u64,
+    node_id: u64,
+    mut graph: FlowGraph,
+) -> Option<u64> {
+    let node = ast.nodes[node_id]
+    if node.kind is .If {
+        if node.children.len() != 3 {
+            graph.reason = "conditional requires an explicit else branch"
+            return .None
+        }
+        if !cfg_is_bool_condition(ast, function, node.children[0]) {
+            graph.reason = "condition must be a boolean literal or parameter"
+            return .None
+        }
+        let then_block = ast.nodes[node.children[1]]
+        let else_block = ast.nodes[node.children[2]]
+        if !(then_block.kind is .Block) || !(else_block.kind is .Block) ||
+            then_block.children.len() != 1 || else_block.children.len() != 1
+        {
+            graph.reason = "each branch must contain one expression"
+            return .None
+        }
+        let block_id = graph.blocks.len()
+        graph.blocks.push(cfg_block(block_id, .Branch, node_id))
+        let then_id = cfg_add_expression(
+            ast,
+            function,
+            body,
+            then_block.children[0],
+            mut graph,
+        )
+        if then_id is .None { return .None }
+        let else_id = cfg_add_expression(
+            ast,
+            function,
+            body,
+            else_block.children[0],
+            mut graph,
+        )
+        if else_id is .None { return .None }
+        graph.edges.push(FlowEdge {
+            from: block_id,
+            to: then_id.unwrap_or(0),
+            kind: .True,
+        })
+        graph.edges.push(FlowEdge {
+            from: block_id,
+            to: else_id.unwrap_or(0),
+            kind: .False,
+        })
+        return .Some(block_id)
+    }
+    if node.kind is .Return {
+        if node.children.len() != 1 ||
+            !cfg_is_integer_expression(ast, function, body, node.children[0])
+        {
+            graph.reason = "return blocks require one supported integer result"
+            return .None
+        }
+        let block_id = graph.blocks.len()
+        graph.blocks.push(cfg_block(block_id, .Basic, node_id))
+        return .Some(block_id)
+    }
+    if !cfg_is_integer_expression(ast, function, body, node_id) {
+        graph.reason = "terminal blocks must be side-effect-free integer expressions"
+        return .None
+    }
+    let block_id = graph.blocks.len()
+    graph.blocks.push(cfg_block(block_id, .Basic, node_id))
+    .Some(block_id)
+}
+
+priv fn cfg_add_sequence(
+    ast: Ast,
+    function: u64,
+    body: u64,
+    mut graph: FlowGraph,
+) -> Option<u64> {
+    let children = ast.nodes[body].children
+    if children.len() < 2 {
+        graph.reason = "statement dispatcher requires declarations/statements and a result"
+        return .None
+    }
+    let prefix_count: u64 = 0
+    while prefix_count < children.len() - 1 {
+        let declaration = ast.nodes[children[prefix_count]]
+        if !(declaration.kind is .Let) { break }
+        if declaration.name == "" || declaration.name == "_" ||
+            !cfg_is_integer_name(ast, function, body, declaration.name)
+        {
+            graph.reason = "only named, explicitly typed integer locals may be hoisted"
+            return .None
+        }
+        let initializer = for child in declaration.children {
+            if !(ast.nodes[child].kind is .Type) { break child }
+        } else { std.u64.MAX }
+        if initializer == std.u64.MAX ||
+            !cfg_is_integer_expression(ast, function, body, initializer)
+        {
+            graph.reason = "hoisted integer locals require a supported initializer"
+            return .None
+        }
+        prefix_count += 1
+    }
+    if prefix_count == children.len() - 1 {
+        graph.reason = "statement dispatcher requires a final result expression"
+        return .None
+    }
+    let terminal_index = children.len() - 1
+    let root = cfg_add_expression(
+        ast,
+        function,
+        body,
+        children[terminal_index],
+        mut graph,
+    )
+    if root is .None { return .None }
+    let next = root.unwrap_or(0)
+    let index = terminal_index
+    while index > prefix_count {
+        index -= 1
+        let statement_id = children[index]
+        let statement = ast.nodes[statement_id]
+        if !(statement.kind is .Binary) || statement.op != "=" ||
+            statement.children.len() != 2
+        {
+            graph.reason = "only scalar integer assignments are supported between blocks"
+            return .None
+        }
+        let target = ast.nodes[statement.children[0]]
+        if !(target.kind is .Name) ||
+            !cfg_is_mutable_integer(ast, body, target.name) ||
+            !cfg_is_integer_expression(ast, function, body, statement.children[1])
+        {
+            graph.reason = "assignment must update a typed mutable integer local"
+            return .None
+        }
+        let block_id = graph.blocks.len()
+        graph.blocks.push(cfg_block(block_id, .Statement, statement_id))
+        graph.edges.push(FlowEdge { from: block_id, to: next, kind: .Normal })
+        next = block_id
+    }
+    graph.conditional = body
+    .Some(next)
+}
+
+priv fn cfg_assignment_supported(
+    ast: Ast,
+    function: u64,
+    body: u64,
+    assignment_id: u64,
+) -> bool {
+    let assignment = ast.nodes[assignment_id]
+    if !(assignment.kind is .Binary) || assignment.op != "=" ||
+        assignment.children.len() != 2
+    { return false }
+    let target = ast.nodes[assignment.children[0]]
+    target.kind is .Name &&
+        cfg_is_mutable_integer(ast, body, target.name) &&
+        cfg_is_integer_expression(ast, function, body, assignment.children[1])
+}
+
+priv fn cfg_add_loop_sequence(
+    ast: Ast,
+    function: u64,
+    body: u64,
+    mut graph: FlowGraph,
+) -> Option<u64> {
+    let children = ast.nodes[body].children
+    if children.len() < 2 {
+        graph.reason = "loop dispatcher requires scalar state and a result"
+        return .None
+    }
+    let loop_index = for i in 0..children.len() {
+        if ast.nodes[children[i]].kind is .While { break i }
+    } else { std.u64.MAX }
+    if loop_index == std.u64.MAX || loop_index + 2 != children.len() {
+        graph.reason = "loop dispatcher supports one while loop immediately before the result"
+        return .None
+    }
+    for i in 0..loop_index {
+        let declaration = ast.nodes[children[i]]
+        if !(declaration.kind is .Let) || declaration.name == "" ||
+            declaration.name == "_" ||
+            !cfg_is_integer_name(ast, function, body, declaration.name)
+        {
+            graph.reason = "loop state must use named explicitly typed integer locals"
+            return .None
+        }
+        let initializer = for child in declaration.children {
+            if !(ast.nodes[child].kind is .Type) { break child }
+        } else { std.u64.MAX }
+        if initializer == std.u64.MAX ||
+            !cfg_is_integer_expression(ast, function, body, initializer)
+        {
+            graph.reason = "loop state locals require supported integer initializers"
+            return .None
+        }
+    }
+    let loop_id = children[loop_index]
+    let loop_node = ast.nodes[loop_id]
+    if loop_node.children.len() != 2 ||
+        !cfg_is_bool_condition(ast, function, loop_node.children[0])
+    {
+        graph.reason = "while condition must be a supported pure boolean expression"
+        return .None
+    }
+    let loop_body = ast.nodes[loop_node.children[1]]
+    if !(loop_body.kind is .Block) || loop_body.children.len() != 2 {
+        graph.reason = "loop body must contain one conditional assignment and one back-edge assignment"
+        return .None
+    }
+    let branch_id = loop_body.children[0]
+    let branch = ast.nodes[branch_id]
+    if !(branch.kind is .If) || branch.children.len() != 3 ||
+        !cfg_is_bool_condition(ast, function, branch.children[0])
+    {
+        graph.reason = "loop body must begin with a supported if/else branch"
+        return .None
+    }
+    let then_block = ast.nodes[branch.children[1]]
+    let else_block = ast.nodes[branch.children[2]]
+    if !(then_block.kind is .Block) || then_block.children.len() != 1 ||
+        !(else_block.kind is .Block) || else_block.children.len() != 1 ||
+        !cfg_assignment_supported(ast, function, body, then_block.children[0]) ||
+        !cfg_assignment_supported(ast, function, body, else_block.children[0])
+    {
+        graph.reason = "each loop branch must contain one supported scalar assignment"
+        return .None
+    }
+    let back_edge_assignment = loop_body.children[1]
+    if !cfg_assignment_supported(ast, function, body, back_edge_assignment) {
+        graph.reason = "loop back edge must follow one supported scalar assignment"
+        return .None
+    }
+    let result_id = children[children.len() - 1]
+    let result = ast.nodes[result_id]
+    if result.kind is .Return {
+        if result.children.len() != 1 ||
+            !cfg_is_integer_expression(ast, function, body, result.children[0])
+        {
+            graph.reason = "loop exit return requires one supported integer result"
+            return .None
+        }
+    } else if !cfg_is_integer_expression(ast, function, body, result_id) {
+        graph.reason = "loop exit requires a supported integer result"
+        return .None
+    }
+    let header_id = graph.blocks.len()
+    graph.blocks.push(cfg_block(header_id, .LoopHeader, loop_id))
+    let branch_block_id = graph.blocks.len()
+    graph.blocks.push(cfg_block(branch_block_id, .Branch, branch_id))
+    let then_id = graph.blocks.len()
+    graph.blocks.push(cfg_block(then_id, .Statement, then_block.children[0]))
+    let else_id = graph.blocks.len()
+    graph.blocks.push(cfg_block(else_id, .Statement, else_block.children[0]))
+    let back_id = graph.blocks.len()
+    graph.blocks.push(cfg_block(back_id, .Statement, back_edge_assignment))
+    let result_block_id = graph.blocks.len()
+    graph.blocks.push(cfg_block(result_block_id, .Basic, result_id))
+    graph.edges.push(FlowEdge { from: header_id, to: branch_block_id, kind: .True })
+    graph.edges.push(FlowEdge { from: header_id, to: result_block_id, kind: .False })
+    graph.edges.push(FlowEdge { from: branch_block_id, to: then_id, kind: .True })
+    graph.edges.push(FlowEdge { from: branch_block_id, to: else_id, kind: .False })
+    graph.edges.push(FlowEdge { from: then_id, to: back_id, kind: .Normal })
+    graph.edges.push(FlowEdge { from: else_id, to: back_id, kind: .Normal })
+    graph.edges.push(FlowEdge { from: back_id, to: header_id, kind: .Back })
+    graph.conditional = body
+    .Some(header_id)
+}
+
+priv fn cfg_signature_has_effects(ast: Ast, function: u64, body: u64) -> bool {
+    for token in ast.tokens {
+        if token.lo < ast.nodes[function].span.lo || token.lo >= ast.nodes[body].span.lo {
+            continue
+        }
+        if is_word(ast.source, token, "needs") || is_word(ast.source, token, "fails") ||
+            is_word(ast.source, token, "ensures") || is_word(ast.source, token, "requires") ||
+            is_word(ast.source, token, "from") || is_word(ast.source, token, "mut")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cfg_body_has_unsafe_control(ast: Ast, function: u64) -> bool {
+    for i in 0..ast.tokens.len() {
+        let token = ast.tokens[i]
+        if token.lo < ast.nodes[function].span.lo || token.hi > ast.nodes[function].span.hi {
+            continue
+        }
+        if is_word(ast.source, token, "mut") {
+            if i > 0 && is_word(ast.source, ast.tokens[i - 1], "let") { continue }
+            return true
+        }
+        if is_word(ast.source, token, "move") || is_word(ast.source, token, "defer") ||
+            is_word(ast.source, token, "errdefer") ||
+            is_word(ast.source, token, "break") ||
+            is_word(ast.source, token, "continue") || is_word(ast.source, token, "fail") ||
+            is_word(ast.source, token, "try") || is_punct(ast.source, token, "?")
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn cfg_analyze_function(ast: Ast, function: u64) -> FlowGraph {
+    if function >= ast.nodes.len() || !(ast.nodes[function].kind is .Function) {
+        return cfg_fallback(ast, function, "node is not a function")
+    }
+    let body_id = for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Block { break child }
+    } else { return cfg_fallback(ast, function, "function body is not represented as a block") }
+    let body = ast.nodes[body_id]
+    if body.children.len() == 0 {
+        return cfg_fallback(ast, function, "function body is empty")
+    }
+    if cfg_signature_has_effects(ast, function, body_id) {
+        return cfg_fallback(ast, function, "effect, failure, mutable, or borrow contracts are not flattenable")
+    }
+    if cfg_body_has_unsafe_control(ast, function) {
+        return cfg_fallback(ast, function, "ownership-sensitive control or mutable state is not flattenable")
+    }
+
+    let graph = FlowGraph {
+        function,
+        conditional: if body.children.len() == 1 { body.children[0] } else { body_id },
+        blocks: [cfg_block(0, .Entry, function)],
+        edges: [],
+        eligible: false,
+        reason: "",
+    }
+    let has_while = for child in body.children {
+        if ast.nodes[child].kind is .While { break true }
+    } else { false }
+    let root = if body.children.len() == 1 {
+        cfg_add_expression(ast, function, body_id, body.children[0], mut graph)
+    } else if has_while {
+        cfg_add_loop_sequence(ast, function, body_id, mut graph)
+    } else {
+        cfg_add_sequence(ast, function, body_id, mut graph)
+    }
+    if root is .None {
+        return cfg_fallback(
+            ast,
+            function,
+            if graph.reason == "" {
+                "branches must be explicit nested conditionals or side-effect-free integer expressions"
+            } else {
+                graph.reason
+            },
+        )
+    }
+    let root_block = root.unwrap_or(0)
+    let branch_count: u64 = 0
+    for block in graph.blocks {
+        if block.kind is .Branch || block.kind is .LoopHeader { branch_count += 1 }
+    }
+    if branch_count == 0 && body.children.len() == 1 {
+        return cfg_fallback(ast, function, "function has no conditional branches to flatten")
+    }
+    graph.edges.push(FlowEdge { from: 0, to: root_block, kind: .Normal })
+    let exit_id = graph.blocks.len()
+    graph.blocks.push(cfg_block(exit_id, .Exit, function))
+    for block in graph.blocks {
+        if block.kind is .Basic {
+            graph.edges.push(FlowEdge {
+                from: block.id,
+                to: exit_id,
+                kind: .Normal,
+            })
+        }
+    }
+    graph.eligible = true
+    graph
+}
+
+pub fn flow_graph_dump(graph: FlowGraph) -> str {
+    let out = "Function node ${graph.function}; eligible=${graph.eligible}; reason=${graph.reason}\n"
+    for block in graph.blocks {
+        out.push("block ${block.id}: ${block.kind} syntax=${block.syntax_node}\n")
+    }
+    for edge in graph.edges {
+        out.push("edge ${edge.from} -> ${edge.to} ${edge.kind}\n")
+    }
+    out
+}
+
+priv fn cfg_target(graph: FlowGraph, from: u64, kind: FlowEdgeKind) -> u64 {
+    for edge in graph.edges {
+        if edge.from == from && edge.kind == kind { return edge.to }
+    }
+    std.u64.MAX
+}
+
+test "CFG identifies branch blocks, edges, and merge for a flattenable function" {
+    let ast = parse_ast("priv fn choose(flag: bool) -> u64 { if flag { 7 } else { 11 } }")?
+    let function = ast.nodes[ast.root].children[0]
+    let graph = cfg_analyze_function(ast, function)
+    assert graph.eligible
+    assert graph.blocks.len() == 5
+    assert graph.edges.len() == 5
+    assert graph.edges[0].kind is .True
+    assert graph.edges[1].kind is .False
+    assert graph.blocks[4].kind is .Exit
+}
+
+test "CFG builds multiple dispatcher blocks for nested branch trees" {
+    let ast = parse_ast("priv fn route(a: bool, b: bool, c: bool) -> u64 { if a { if b { 1 } else { 2 } } else { if c { 3 } else { 4 } } }")?
+    let function = ast.nodes[ast.root].children[0]
+    let graph = cfg_analyze_function(ast, function)
+    assert graph.eligible
+    assert graph.blocks.len() == 9
+    assert graph.edges.len() == 11
+    let branches: u64 = 0
+    let terminals: u64 = 0
+    for block in graph.blocks {
+        if block.kind is .Branch { branches += 1 }
+        if block.kind is .Basic { terminals += 1 }
+    }
+    assert branches == 3
+    assert terminals == 4
+}
+
+test "CFG consumes sequential mutable integer blocks and a final branch" {
+    let source = "priv fn state(flag: bool) -> u64 { let total: u64 = 3\n total = total + 7\n total = total * 2\n if flag { total + 1 } else { total + 5 } }"
+    let ast = parse_ast(source)?
+    let function = ast.nodes[ast.root].children[0]
+    let graph = cfg_analyze_function(ast, function)
+    assert graph.eligible
+    assert graph.conditional == ast.nodes[function].children[ast.nodes[function].children.len() - 1]
+    let statements: u64 = 0
+    let branches: u64 = 0
+    for block in graph.blocks {
+        if block.kind is .Statement { statements += 1 }
+        if block.kind is .Branch { branches += 1 }
+    }
+    assert statements == 2
+    assert branches == 1
+}
+
+test "CFG models loop headers, branch merges, and a real back edge" {
+    let source = "priv fn accumulate(limit: u64) -> u64 { let index: u64 = 0\n let total: u64 = 0\n while index < limit { if index % 2 == 0 { total = total + index } else { total = total + 1 }\n index = index + 1 }\n total }"
+    let ast = parse_ast(source)?
+    let function = ast.nodes[ast.root].children[0]
+    let graph = cfg_analyze_function(ast, function)
+    assert graph.eligible
+    let loop_headers: u64 = 0
+    let branches: u64 = 0
+    let statements: u64 = 0
+    let back_edges: u64 = 0
+    for block in graph.blocks {
+        if block.kind is .LoopHeader { loop_headers += 1 }
+        if block.kind is .Branch { branches += 1 }
+        if block.kind is .Statement { statements += 1 }
+    }
+    for edge in graph.edges {
+        if edge.kind is .Back { back_edges += 1 }
+    }
+    assert loop_headers == 1
+    assert branches == 1
+    assert statements == 3
+    assert back_edges == 1
+}
+
+test "CFG models nested branch returns as distinct terminal blocks" {
+    let source = "priv fn classify(value: u64, flag: bool) -> u64 { if flag { if value < 5 { return 11 } else { return 13 } } else { if value < 9 { return 17 } else { return 19 } } }"
+    let ast = parse_ast(source)?
+    let function = ast.nodes[ast.root].children[0]
+    let graph = cfg_analyze_function(ast, function)
+    assert graph.eligible
+    let branches: u64 = 0
+    let returns: u64 = 0
+    for block in graph.blocks {
+        if block.kind is .Branch { branches += 1 }
+        if block.kind is .Basic && ast.nodes[block.syntax_node].kind is .Return {
+            returns += 1
+        }
+    }
+    assert branches == 3
+    assert returns == 4
+}
+
+test "CFG leaves straight-line functions eligible for other passes but not flattening" {
+    let ast = parse_ast("priv fn value() -> u64 { 42u64 }")?
+    let function = ast.nodes[ast.root].children[0]
+    let graph = cfg_analyze_function(ast, function)
+    assert !graph.eligible
+    assert graph.reason.contains("no conditional branches")
+}
+
+test "CFG refuses effectful or ownership-sensitive functions with a reason" {
+    let ast = parse_ast("priv fn choose(flag: bool) needs { std.sys.Stdio } -> u64 { if flag { 7 } else { 11 } }")?
+    let function = ast.nodes[ast.root].children[0]
+    let graph = cfg_analyze_function(ast, function)
+    assert !graph.eligible
+    assert graph.reason != ""
+}

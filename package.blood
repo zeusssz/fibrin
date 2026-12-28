@@ -1,0 +1,8 @@
+Package {
+    name: "fibrin"
+    version: "0.1.0"
+    entry: "fibrin.main"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Env, .Process, .Stdio]
+    test_caps: [.Fs, .Env, .Process, .Stdio]
+}

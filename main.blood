@@ -1,0 +1,8 @@
+namespace fibrin
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run(args.view_of())?
+    }
+}
