@@ -176,8 +176,8 @@ priv fn cfg_is_integer_expression(
         return cfg_is_integer_name(ast, function, body, node.name)
     }
     if node.kind is .Binary && node.children.len() == 2 &&
-        (node.op == "+" || node.op == "-" || node.op == "*" || node.op == "^" ||
-            node.op == "%")
+        (node.op == "+" || node.op == "-" || node.op == "*" || node.op == "/" ||
+            node.op == "^" || node.op == "%")
     {
         return cfg_is_integer_expression(ast, function, body, node.children[0]) &&
             cfg_is_integer_expression(ast, function, body, node.children[1])

@@ -1510,7 +1510,10 @@ priv fn transform_conditionals(source: str, seed: u64) -> (str, u64) fails { Fro
         {
             continue
         }
-        let invert = ((seed % 2u64) + (serial % 2u64)) % 2u64 == 0u64
+        let condition_is_negated = condition.kind is .Unary &&
+            condition.op == "!" && condition.children.len() == 1u64
+        let invert = !condition_is_negated &&
+            ((seed % 2u64) + (serial % 2u64)) % 2u64 == 0u64
         let scrutinee = if invert {
             let condition = ast_clone_flatten_expr(mut ast, children[0])
             ast_add_generated(mut ast, .Unary, "", "!", [condition])
@@ -2229,13 +2232,39 @@ priv fn hex_u64(value: u64) -> str {
 priv fn parse_integer_literal(source: str, token: Token) -> Option<(u64, str)> {
     let digits: str = ""
     let i = token.lo
-    while i < token.hi && (digit(source.byte(i)) || source.byte(i) == '_') {
-        if source.byte(i) != '_' { digits.push(source[i..i + 1]) }
-        i += 1
+    let hexadecimal = i + 1u64 < token.hi && source.byte(i) == '0' &&
+        (source.byte(i + 1u64) == 'x' || source.byte(i + 1u64) == 'X')
+    if hexadecimal { i += 2u64 }
+    while i < token.hi {
+        let byte = source.byte(i)
+        let valid_digit = if hexadecimal {
+            hex_digit_value(byte) != std.u32.MAX
+        } else {
+            digit(byte)
+        }
+        if valid_digit || byte == '_' {
+            if byte != '_' { digits.push(source[i..i + 1u64]) }
+            i += 1u64
+        } else {
+            break
+        }
     }
-    if digits.len == 0 || (digits.len > 1 && digits.byte(0) == '0') { return .None }
+    if digits.len == 0 || (!hexadecimal && digits.len > 1u64 && digits.byte(0) == '0') {
+        return .None
+    }
     let suffix = source[i..token.hi]
     if !allowed_integer_suffix(suffix) { return .None }
+    if hexadecimal {
+        let parsed: u64 = 0u64
+        for index in 0..digits.len {
+            let digit_value = hex_digit_value(digits.byte(index))
+            if digit_value == std.u32.MAX { return .None }
+            let digit_u64 = digit_value.to_u64()
+            if parsed > (std.u64.MAX - digit_u64) / 16u64 { return .None }
+            parsed = parsed * 16u64 + digit_u64
+        }
+        return .Some((parsed, suffix.clone()))
+    }
     let parsed = try { std.num.parse_u64(digits)? } catch {
         std.Malformed { .. } => return .None
         std.Overflow { .. } => return .None
@@ -2322,8 +2351,36 @@ priv fn transform_boolean_expressions(source: str, seed: u64) -> (str, u64) fail
     (output, transformed)
 }
 
+priv fn comparison_operand_is_integer(
+    source: str,
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+) -> bool {
+    let node = ast.nodes[node_id]
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return false }
+        return parse_integer_literal(source, ast.tokens[token_at.unwrap_or(0)]) is .Some
+    }
+    if !(node.kind is .Name) { return false }
+    for reference in model.references {
+        if reference.node != node_id { continue }
+        let symbol = model.symbols[reference.symbol]
+        if !(symbol.kind is .Local) && !(symbol.kind is .Parameter) { return false }
+        let declaration = ast.nodes[symbol.declaration]
+        for child in declaration.children {
+            let ty = ast.nodes[child]
+            if ty.kind is .Type { return cfg_is_integer_type(ty.name) }
+        }
+        return false
+    }
+    false
+}
+
 priv fn transform_comparisons(source: str) -> (str, u64) fails { FrontendError } {
     let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
     let original_nodes = ast.nodes.len()
     let transformed: u64 = 0
     for node_id in 0..original_nodes {
@@ -2331,16 +2388,8 @@ priv fn transform_comparisons(source: str) -> (str, u64) fails { FrontendError }
         if !(node.kind is .Binary) || node.children.len() != 2 ||
             (node.op != "==" && node.op != "!=" && node.op != "<" && node.op != ">" &&
                 node.op != "<=" && node.op != ">=") ||
-            !(ast.nodes[node.children[0]].kind is .Number) ||
-            !(ast.nodes[node.children[1]].kind is .Number)
-        {
-            continue
-        }
-        let left_token = ast_token_index(ast, ast.nodes[node.children[0]].span)
-        let right_token = ast_token_index(ast, ast.nodes[node.children[1]].span)
-        if left_token is .None || right_token is .None { continue }
-        if parse_integer_literal(source, ast.tokens[left_token.unwrap_or(0)]) is .None ||
-            parse_integer_literal(source, ast.tokens[right_token.unwrap_or(0)]) is .None
+            !comparison_operand_is_integer(source, ast, model, node.children[0]) ||
+            !comparison_operand_is_integer(source, ast, model, node.children[1])
         {
             continue
         }
@@ -2370,6 +2419,24 @@ priv fn ast_number_node(mut ast: Ast, value: u64, suffix: str) -> u64 {
     ast_add_generated_leaf(mut ast, .Number, "${hex_u64(value)}${suffix}")
 }
 
+priv fn integer_suffix_max(suffix: str) -> u64 {
+    if suffix == "u8" { 255u64 }
+    else if suffix == "i8" { 127u64 }
+    else if suffix == "u16" { 65535u64 }
+    else if suffix == "i16" { 32767u64 }
+    else if suffix == "u32" { 4294967295u64 }
+    else if suffix == "i32" { 2147483647u64 }
+    else if suffix == "i64" { 9223372036854775807u64 }
+    else { std.u64.MAX }
+}
+
+priv fn number_mask(seed: u64, serial: u64, maximum: u64) -> u64 {
+    let bound = if maximum > 31u64 { 31u64 } else { maximum }
+    let state = ((seed % 2147483647u64) +
+        (((serial % 2147483647u64) * 48271u64) % 2147483647u64)) % 2147483647u64
+    (state % bound) + 1u64
+}
+
 priv fn ast_number_expression(
     mut ast: Ast,
     value: u64,
@@ -2377,31 +2444,48 @@ priv fn ast_number_expression(
     seed: u64,
     serial: u64,
 ) -> u64 {
-    let strategy = ((seed % 3u64) + (serial % 3u64)) % 3u64
-    let factor = ((seed % 5u64) + (serial % 5u64)) % 5u64 + 3u64
-    let quotient = value / factor
-    let remainder = value % factor
-    let quotient_node: u64 = 0
-    if strategy == 0u64 {
-        quotient_node = ast_number_node(mut ast, quotient, suffix)
-    } else {
-        let inner_factor = if strategy == 1u64 {
-            2u64
-        } else {
-            ((seed % 3u64) + (serial % 3u64)) % 3u64 + 3u64
+    let maximum = integer_suffix_max(suffix)
+    if value == 0u64 || value == 1u64 {
+        let mask = number_mask(seed, serial, maximum)
+        let left = ast_number_node(mut ast, mask, suffix)
+        let right = ast_number_node(mut ast, mask, suffix)
+        if value == 0u64 {
+            return ast_add_generated(mut ast, .Binary, "", "-", [left, right])
         }
-        let high = quotient / inner_factor
-        let low = quotient % inner_factor
-        let high_node = ast_number_node(mut ast, high, suffix)
-        let factor_node = ast_add_generated_leaf(mut ast, .Number, "${inner_factor}${suffix}")
-        let high_product = ast_add_generated(mut ast, .Binary, "", "*", [high_node, factor_node])
-        let low_node = ast_number_node(mut ast, low, suffix)
-        quotient_node = ast_add_generated(mut ast, .Binary, "", "+", [high_product, low_node])
+        return ast_add_generated(mut ast, .Binary, "", "/", [left, right])
     }
-    let factor_node = ast_add_generated_leaf(mut ast, .Number, "${factor}${suffix}")
-    let product = ast_add_generated(mut ast, .Binary, "", "*", [quotient_node, factor_node])
-    let remainder_node = ast_number_node(mut ast, remainder, suffix)
-    ast_add_generated(mut ast, .Binary, "", "+", [product, remainder_node])
+    let start = 2u64 + ((seed % 7u64) + ((serial % 7u64) * 3u64)) % 7u64
+    let factor: u64 = 0u64
+    let attempts: u64 = 0u64
+    while attempts < 7u64 {
+        let candidate = 2u64 + ((start - 2u64 + attempts) % 7u64)
+        if candidate < value && value % candidate != 0u64 {
+            factor = candidate
+            break
+        }
+        attempts += 1u64
+    }
+    if factor > 0u64 {
+        let quotient = value / factor
+        let remainder = value % factor
+        let quotient_node = ast_number_node(mut ast, quotient, suffix)
+        let factor_node = ast_number_node(mut ast, factor, suffix)
+        let product = ast_add_generated(mut ast, .Binary, "", "*", [quotient_node, factor_node])
+        let remainder_node = ast_number_node(mut ast, remainder, suffix)
+        return ast_add_generated(mut ast, .Binary, "", "+", [product, remainder_node])
+    }
+    let modulus = value - 1u64
+    let seed_part = seed % modulus
+    let serial_part = serial % modulus
+    let offset_index = if seed_part >= modulus - serial_part {
+        seed_part - (modulus - serial_part)
+    } else {
+        seed_part + serial_part
+    }
+    let offset = offset_index + 1u64
+    let left = ast_number_node(mut ast, value - offset, suffix)
+    let right = ast_number_node(mut ast, offset, suffix)
+    ast_add_generated(mut ast, .Binary, "", "+", [left, right])
 }
 
 priv fn ast_is_range_endpoint(ast: Ast, node_id: u64) -> bool {
@@ -2476,6 +2560,28 @@ priv fn dataflow_is_arithmetic(op: str) -> bool {
     op == "+" || op == "-" || op == "*" || op == "^"
 }
 
+priv fn dataflow_node_is_integer_expr(
+    source: str,
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+) -> bool {
+    let node = ast.nodes[node_id]
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return false }
+        return parse_integer_literal(source, ast.tokens[token_at.unwrap_or(0)]) is .Some
+    }
+    if node.kind is .Name {
+        return dataflow_name_is_typed_integer(ast, model, node_id)
+    }
+    if node.kind is .Binary && node.children.len() == 2 && dataflow_is_arithmetic(node.op) {
+        return dataflow_node_is_integer_expr(source, ast, model, node.children[0]) &&
+            dataflow_node_is_integer_expr(source, ast, model, node.children[1])
+    }
+    false
+}
+
 priv fn transform_data_flow(
     source: str,
     mut names: NameAllocator,
@@ -2493,14 +2599,25 @@ priv fn transform_data_flow(
             !dataflow_is_arithmetic(node_op)
         { continue }
         let parent_id = ast.nodes[node_id].parent
-        if parent_id >= ast.nodes.len() || !(ast.nodes[parent_id].kind is .Let) {
-            continue
+        if parent_id >= ast.nodes.len() { continue }
+        let parent = ast.nodes[parent_id]
+        let is_initializer = if parent.kind is .Let {
+            let parent_children = parent.children
+            for child in parent_children {
+                if !(ast.nodes[child].kind is .Type) { break child == node_id }
+            } else { false }
+        } else {
+            false
         }
-        let parent_children = ast.nodes[parent_id].children.clone()
-        let is_initializer = for child in parent_children {
-            if !(ast.nodes[child].kind is .Type) { break child == node_id }
-        } else { false }
-        if !is_initializer { continue }
+        let is_block_tail: bool = false
+        if parent.kind is .Block && parent.children.len() > 0 {
+            is_block_tail = parent.children[parent.children.len() - 1u64] == node_id
+        }
+        let is_return_value: bool = false
+        if parent.kind is .Return && parent.children.len() == 1u64 {
+            is_return_value = parent.children[0] == node_id
+        }
+        if !is_initializer && !is_block_tail && !is_return_value { continue }
         let function = ast_enclosing_function(ast, node_id)
         if function == std.u64.MAX { continue }
         let left_id = node_children[0]
@@ -2517,15 +2634,15 @@ priv fn transform_data_flow(
             let right_name = fresh_name(mut names, .Generated)
             let left_value = ast_clone_flatten_expr(mut ast, left_id)
             let right_value = ast_clone_flatten_expr(mut ast, right_id)
-            let left_binding = ast_add_generated(mut ast, .Let, left_name.clone(), "", [left_value])
-            let right_binding = ast_add_generated(mut ast, .Let, right_name.clone(), "", [right_value])
+            let left_binding = ast_add_generated(mut ast, .Let, left_name, "", [left_value])
+            let right_binding = ast_add_generated(mut ast, .Let, right_name, "", [right_value])
             let left_ref = ast_add_generated_leaf(mut ast, .Name, left_name)
             let right_ref = ast_add_generated_leaf(mut ast, .Name, right_name)
             let expression = ast_add_generated(
                 mut ast,
                 .Binary,
                 "",
-                node_op.clone(),
+                node_op,
                 [left_ref, right_ref],
             )
             let block = ast_add_generated(
@@ -2547,25 +2664,16 @@ priv fn transform_data_flow(
             std.u64.MAX
         }
         if nested_id == std.u64.MAX { continue }
-        let nested_children = ast.nodes[nested_id].children.clone()
-        if nested_children.len() != 2 { continue }
-        let inner_left = nested_children[0]
-        let inner_right = nested_children[1]
-        if !(ast.nodes[inner_left].kind is .Name) ||
-            !(ast.nodes[inner_right].kind is .Name) ||
-            !dataflow_name_is_typed_integer(ast, model, inner_left) ||
-            !dataflow_name_is_typed_integer(ast, model, inner_right)
-        { continue }
         let other_id = if nested_id == left_id { right_id } else { left_id }
-        if !(ast.nodes[other_id].kind is .Name) ||
-            !dataflow_name_is_typed_integer(ast, model, other_id)
+        if !dataflow_node_is_integer_expr(source, ast, model, nested_id) ||
+            !dataflow_node_is_integer_expr(source, ast, model, other_id)
         { continue }
         let intermediate_name = fresh_name(mut names, .Generated)
         let nested_expression = ast_clone_flatten_expr(mut ast, nested_id)
         let intermediate = ast_add_generated(
             mut ast,
             .Let,
-            intermediate_name.clone(),
+            intermediate_name,
             "",
             [nested_expression],
         )
@@ -3140,24 +3248,31 @@ test "seeded arithmetic expressions decompose integers without changing their ty
     let result = obfuscate(source, 0, [])?
     assert result.numbers == 1
     assert result.number_expressions == 1
-    assert result.text.contains("0xeu64 * 3u64")
-}
-
-test "quotient and remainder arithmetic handles small values without underflow" {
-    let result = obfuscate("priv fn one() -> u64 { 1u64 }", 1, [])?
-    assert result.text.contains("* 4u64")
-    assert result.text.contains("+ 0x1u64")
-}
-
-test "seeded arithmetic pass emits distinct quotient-based expression trees" {
-    let source = "priv fn values() { (42u64, 42u64, 42u64) }"
-    let result = obfuscate(source, 0, [])?
-    assert result.numbers == 3
-    assert result.number_expressions == 3
     assert result.text.contains(" * ")
     assert result.text.contains(" + ")
-    assert result.text.contains(" * 2u64")
-    assert result.text.contains(" * 4u64")
+    assert !result.text.contains("* 0x0u64")
+}
+
+test "zero and one use non-degenerate bounded arithmetic forms" {
+    let result = obfuscate("priv fn zero() -> u64 { 0u64 }\npriv fn one() -> u64 { 1u64 }", 1, [])?
+    assert result.numbers == 2
+    assert result.text.contains(" / ")
+    assert result.text.contains(" - ")
+    assert !result.text.contains("* 0x0u64")
+    assert !result.text.contains("+ 0x0u64")
+}
+
+test "seeded arithmetic pass emits distinct non-degenerate expression trees" {
+    let source = "priv fn values() { (42u64, 42u64, 42u64) }"
+    let first = obfuscate(source, 0, [])?
+    let second = obfuscate(source, 1, [])?
+    assert first.numbers == 3
+    assert first.number_expressions == 3
+    assert first.text.contains(" * ")
+    assert first.text.contains(" + ")
+    assert first.text != second.text
+    assert !first.text.contains("* 0x0u64")
+    assert !first.text.contains("+ 0x0u64")
 }
 
 test "data-flow pass materializes typed operands and isolates dependencies" {
@@ -3183,6 +3298,50 @@ test "data-flow pass materializes typed operands and isolates dependencies" {
     assert result.text.contains("left")
     assert result.text.contains("middle")
     assert result.text.contains("right")
+    let _ = parse_ast(result.text)?
+}
+
+test "data-flow pass materializes pure arithmetic dependencies in tail expressions" {
+    let result = obfuscate_with_config(
+        "priv fn calculate(left: u64, right: u64) -> u64 { left + right * 2 }",
+        88,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            data_flow: true,
+        },
+    )?
+    assert result.data_flow_dependencies == 1
+    assert result.text.contains("let ")
+    assert result.text.contains("right * 2")
+    let _ = parse_ast(result.text)?
+}
+
+test "data-flow pass materializes mixed literal arithmetic dependencies" {
+    let result = obfuscate_with_config(
+        "priv fn calculate(left: u64, right: u64) -> u64 { let result: u64 = left + right * 2\n result }",
+        88,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            data_flow: true,
+        },
+    )?
+    assert result.data_flow_dependencies == 1
+    assert result.text.contains("let ")
+    assert result.text.contains("right * 2")
     let _ = parse_ast(result.text)?
 }
 
@@ -3231,6 +3390,14 @@ test "ordering comparisons invert only for integer literal operands" {
     assert result.comparison_expressions == 1
     assert result.text.contains("!((")
     assert result.text.contains(">=")
+}
+
+test "comparison inversion also handles typed integer variables" {
+    let result = obfuscate("priv fn less(value: u64) -> bool { value < 9u64 }", 6, [])?
+    assert result.comparison_expressions == 1
+    assert result.text.contains("!(")
+    assert result.text.contains(">=")
+    let _ = parse_ast(result.text)?
 }
 
 test "selective CFG flattening emits a dispatcher for pure boolean branches" {

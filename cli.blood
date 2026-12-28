@@ -34,14 +34,14 @@ priv struct ProjectReport {
 
 priv fn help() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let text = ""
-    text.push("blood-obf 0.1.0 (Blood 0.0.23)\n")
+    text.push("fibrin 0.1.0 (Blood 0.0.23)\n")
     text.push("Usage:\n")
-    text.push("  blood-obf obfuscate <input.blood|project-dir> -o <output.blood|output-dir> [--preset safe|balanced|aggressive] [--names compact|opaque|mixed|contextual] [--name-charset letters|alphanumeric] [--mapping FILE] [--recursive] [--seed N] [--preserve NAME] [--data-flow|--no-data-flow] [--virtualize|--no-virtualize] [--virtualize-limit N] [--virtualize-min-complexity N] [--no-rename] [--no-strings] [--no-numbers] [--no-expressions] [--no-booleans] [--no-comparisons] [--no-control-flow] [--flatten] [--dry-run] [--overwrite] [--report]\n")
-    text.push("  blood-obf ast <input.blood> [--tree] [--symbols]\n")
-    text.push("  blood-obf inspect <input.blood>\n")
-    text.push("  blood-obf verify <input.blood>\n")
-    text.push("  blood-obf version\n")
-    text.push("  blood-obf help\n\n")
+    text.push("  fibrin obfuscate <input.blood|project-dir> -o <output.blood|output-dir> [--preset safe|balanced|aggressive] [--names compact|opaque|mixed|contextual] [--name-charset letters|alphanumeric] [--mapping FILE] [--recursive] [--seed N] [--preserve NAME] [--data-flow|--no-data-flow] [--virtualize|--no-virtualize] [--virtualize-limit N] [--virtualize-min-complexity N] [--no-rename] [--no-strings] [--no-numbers] [--no-expressions] [--no-booleans] [--no-comparisons] [--no-control-flow] [--flatten] [--dry-run] [--overwrite] [--report]\n")
+    text.push("  fibrin ast <input.blood> [--tree] [--symbols]\n")
+    text.push("  fibrin inspect <input.blood>\n")
+    text.push("  fibrin verify <input.blood>\n")
+    text.push("  fibrin version\n")
+    text.push("  fibrin help\n\n")
     text.push("Passes: seeded semantic names; runtime string/integer rewrites; Boolean/comparison and data-flow restructuring; guarded loop rewrites; CFG flattening; opt-in private-function virtualization.\n")
     text.push("`ast` prints the parsed AST; `--symbols` adds declaration identities and resolved references.\n")
     text.push("Recursive project output preserves the package manifest, directory layout, non-source files, and symlinks. Cross-file private-symbol renaming is conservative.\n")
@@ -229,7 +229,7 @@ priv fn project_transform(
         source_files: 0,
         source_bytes: 0,
         generated_bytes: 0,
-        mapping: "blood-obf project symbol mapping v1\n# path\tsymbol_id\tkind\toriginal\tobfuscated\tdeclaration_byte\n",
+        mapping: "fibrin project symbol mapping v1\n# path\tsymbol_id\tkind\toriginal\tobfuscated\tdeclaration_byte\n",
         renamed: 0,
         strings: 0,
         numbers: 0,
@@ -296,7 +296,7 @@ priv fn project_transform(
         report.source_bytes += source.len()
         report.generated_bytes += result.text.len()
         for line in result.mapping.lines() {
-            if line.starts_with("blood-obf") || line.starts_with("#") { continue }
+            if line.starts_with("fibrin") || line.starts_with("#") { continue }
             report.mapping.push("${relative_path}\t${line}\n")
         }
         report.renamed += result.renamed
@@ -333,7 +333,7 @@ priv fn project_transform(
     if std.sys.Fs.exists(output_root)? {
         fail std.sys.io(std.sys.IoKind.Exists, output_root)
     }
-    let staging = "${output_root}.blood-obf-stage"
+    let staging = "${output_root}.fibrin-stage"
     if std.sys.Fs.exists(staging)? {
         fail std.sys.io(std.sys.IoKind.Exists, staging)
     }
@@ -401,7 +401,7 @@ pub fn run(args: [str]) -> u8
     let command = args[0]
     if command == "help" || command == "--help" || command == "-h" { return help()? }
     if command == "version" {
-        std.sys.Stdio.write_out("blood-obf 0.1.0 (Blood 0.0.23)\n")?
+        std.sys.Stdio.write_out("fibrin 0.1.0 (Blood 0.0.23)\n")?
         return 0
     }
     if command == "ast" {
@@ -432,7 +432,7 @@ pub fn run(args: [str]) -> u8
         return verify_file(args[1])?
     }
     if command != "obfuscate" {
-        std.sys.Stdio.eprintln("unknown command `${command}`; run `blood-obf help`")
+        std.sys.Stdio.eprintln("unknown command `${command}`; run `fibrin help`")
         return 2
     }
 

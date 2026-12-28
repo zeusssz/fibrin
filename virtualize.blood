@@ -1,5 +1,6 @@
 namespace fibrin
 
+@derive(Copy)
 priv struct VmExecution {
     priv value: u64
     priv returned: bool
@@ -2203,10 +2204,10 @@ test "VM virtualizes exclusive u64 for ranges with multiple iterations" {
         91u64,
         3u64,
         1u64,
-        name_allocator(ast, 91u64, .Mixed, .Alphanumeric),
+        mut name_allocator(ast, 91u64, .Mixed, .Alphanumeric),
     )?
-    assert eligible == 1u64
-    assert virtualized == 1u64
+    assert eligible == 2u64
+    assert virtualized == 2u64
     assert skipped == 0u64
     assert report.contains("bytecode verified")
     assert generated.contains("Vec.filled")
@@ -2264,7 +2265,7 @@ test "VM virtualizes if statements without else and nested else-if branches" {
         73u64,
         4u64,
         1u64,
-        name_allocator(ast, 73u64, .Opaque, .Alphanumeric),
+        mut name_allocator(ast, 73u64, .Opaque, .Alphanumeric),
     )?
     assert eligible == 3u64
     assert virtualized == 3u64
@@ -2280,7 +2281,7 @@ test "VM virtualizes if statements without else and nested else-if branches" {
                 dispatch_seed,
                 4u64,
                 1u64,
-                name_allocator(ast, dispatch_seed, .Opaque, .Alphanumeric),
+                mut name_allocator(ast, dispatch_seed, .Opaque, .Alphanumeric),
             )?
         assert seeded_eligible == 3u64
         assert seeded_virtualized == 3u64
@@ -2298,7 +2299,7 @@ test "VM generated interpreter validates code layout and operands at runtime" {
         307u64,
         2u64,
         1u64,
-        allocator,
+        mut allocator,
     )?
     assert eligible == 1u64
     assert virtualized == 1u64
