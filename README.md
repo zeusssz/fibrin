@@ -19,6 +19,6 @@
   <img src="https://img.shields.io/github/last-commit/zeusssz/fibrin?style=flat-square" alt="Last Commit" />
 </p>
 
-The first ever obfuscator for the [Blood programming language](https://blood-lang.org/) ([source code](https://github.com/anomalyco/blood) of Blood), and by virtue, the most secure. 
+The first ever obfuscator for the [Blood programming language](https://blood-lang.org/) ([source code](https://github.com/anomalyco/blood) of Blood), and by virtue of that, the most secure. 
 
 more stuff in the readme soon enough, for now this is it. license is there, use this at your own risk blah blah blah
