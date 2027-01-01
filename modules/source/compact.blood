@@ -1,0 +1,75 @@
+namespace fibrin.modules.source
+
+priv fn compact_pair_merges(left: str, right: str) -> bool {
+    let pair = "${left}${right}"
+    pair == "->" || pair == "=>" || pair == "==" || pair == "!=" ||
+        pair == "<=" || pair == ">=" || pair == "<<" || pair == ">>" ||
+        pair == ".." || pair == "&&" || pair == "||" || pair == "??" ||
+        pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" ||
+        pair == "%=" || pair == "&=" || pair == "|=" || pair == "^=" ||
+        pair == "..=" || pair == "<<=" || pair == ">>=" || pair == "//" ||
+        pair == "::"
+}
+
+priv fn compact_needs_separator(
+    previous: fibrin.Token,
+    current: fibrin.Token,
+    previous_text: str,
+    current_text: str,
+) -> bool {
+    let previous_word = previous.kind is .Word || previous.kind is .Number
+    let current_word = current.kind is .Word || current.kind is .Number
+    if previous_word && current_word { return true }
+    if previous.kind is .Number && current.kind is .Punctuation && current_text == "." {
+        return true
+    }
+    if previous.kind is .Punctuation && current.kind is .Punctuation {
+        return compact_pair_merges(previous_text, current_text)
+    }
+    false
+}
+
+pub fn compact_source(source: str) -> str fails { fibrin.FrontendError } {
+    let lexed = fibrin.lex(source)?
+    let output: str = ""
+    for index in 0..lexed.tokens.len() {
+        let current = lexed.tokens[index]
+        let current_text = fibrin.token_text(source, current)
+        if index > 0 {
+            let previous = lexed.tokens[index - 1u64]
+            let previous_text = fibrin.token_text(source, previous)
+            if current.newline_before {
+                if !output.ends_with("\n") { output.push("\n") }
+            } else if compact_needs_separator(previous, current, previous_text, current_text) {
+                output.push(" ")
+            }
+        }
+        output.push(current_text)
+    }
+    let checked = fibrin.lex(output)?
+    if checked.tokens.len() != lexed.tokens.len() { return source.clone() }
+    for index in 0..lexed.tokens.len() {
+        let before = lexed.tokens[index]
+        let after = checked.tokens[index]
+        if before.kind != after.kind ||
+            fibrin.token_text(source, before) != fibrin.token_text(output, after)
+        {
+            return source.clone()
+        }
+    }
+    output
+}
+
+test "compact source preserves the complete lexical token stream" {
+    let source = "namespace sample.core\n\npriv fn calculate(value: u64) -> u64 {\n    let result = (value + 17u64) * 3u64 // comment\n    result\n}\n"
+    let compacted = compact_source(source)?
+    let before = fibrin.lex(source)?
+    let after = fibrin.lex(compacted)?
+    assert before.tokens.len() == after.tokens.len()
+    for index in 0..before.tokens.len() {
+        assert before.tokens[index].kind == after.tokens[index].kind
+        assert fibrin.token_text(source, before.tokens[index]) ==
+            fibrin.token_text(compacted, after.tokens[index])
+    }
+    assert compacted.len() < source.len()
+}

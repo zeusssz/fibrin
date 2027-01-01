@@ -1,0 +1,260 @@
+namespace fibrin
+
+priv struct VmRuntimeNames {
+    priv code: str
+    priv registers: str
+    priv args: str
+    priv pc: str
+    priv first: str
+    priv second: str
+    priv third: str
+    priv next: str
+    priv initialized: str
+}
+
+priv fn vm_runtime_instruction(
+    kind: u64,
+    names: VmRuntimeNames,
+    record_width: u64,
+) -> str {
+    let code_name = names.code
+    let registers_name = names.registers
+    let args_name = names.args
+    let pc_name = names.pc
+    let first_name = names.first
+    let second_name = names.second
+    let third_name = names.third
+    let next_name = names.next
+    let initialized_name = names.initialized
+    let instruction_count = "${code_name}.len() / ${record_width}u64"
+    let first_register_guard = "if ${first_name} >= ${registers_name}.len() { assert(false) }\n        "
+    let first_initialized_guard = "if ${first_name} >= ${registers_name}.len() || !${initialized_name}[${first_name}] { assert(false) }\n        "
+    let two_register_guard = "if ${first_name} >= ${registers_name}.len() || ${second_name} >= ${registers_name}.len() || !${initialized_name}[${second_name}] { assert(false) }\n        "
+    let two_register_read_guard = "if ${first_name} >= ${registers_name}.len() || ${second_name} >= ${registers_name}.len() || !${initialized_name}[${first_name}] || !${initialized_name}[${second_name}] { assert(false) }\n        "
+    let three_register_guard = "if ${first_name} >= ${registers_name}.len() || ${second_name} >= ${registers_name}.len() || ${third_name} >= ${registers_name}.len() || !${initialized_name}[${second_name}] || !${initialized_name}[${third_name}] { assert(false) }\n        "
+    let jump_target_guard = "if ${first_name} >= ${instruction_count} { assert(false) }\n        "
+    if kind == fibrin.modules.vm.vm_opcode_load_param() {
+        "if ${first_name} >= ${registers_name}.len() || ${second_name} >= ${args_name}.len() { assert(false) }\n        ${registers_name}[${first_name}] = ${args_name}[${second_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_load_const() {
+        "${first_register_guard}${registers_name}[${first_name}] = ${second_name}; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_load_local() || kind == fibrin.modules.vm.vm_opcode_store_local() {
+        "${two_register_guard}${registers_name}[${first_name}] = ${registers_name}[${second_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_add() {
+        "${three_register_guard}${registers_name}[${first_name}] = ${registers_name}[${second_name}] + ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_sub() {
+        "${three_register_guard}${registers_name}[${first_name}] = ${registers_name}[${second_name}] - ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_mul() {
+        "${three_register_guard}${registers_name}[${first_name}] = ${registers_name}[${second_name}] * ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_div() {
+        "${three_register_guard}if ${registers_name}[${third_name}] == 0u64 { assert(false) }\n        ${registers_name}[${first_name}] = ${registers_name}[${second_name}] / ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_rem() {
+        "${three_register_guard}if ${registers_name}[${third_name}] == 0u64 { assert(false) }\n        ${registers_name}[${first_name}] = ${registers_name}[${second_name}] % ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_bit_xor() {
+        "${three_register_guard}${registers_name}[${first_name}] = ${registers_name}[${second_name}] ^ ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_bit_and() {
+        "${three_register_guard}${registers_name}[${first_name}] = ${registers_name}[${second_name}] & ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_bit_or() {
+        "${three_register_guard}${registers_name}[${first_name}] = ${registers_name}[${second_name}] | ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_shift_left() {
+        "${three_register_guard}if ${registers_name}[${third_name}] >= 64u64 { assert(false) }\n        ${registers_name}[${first_name}] = ${registers_name}[${second_name}] << ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_shift_right() {
+        "${three_register_guard}if ${registers_name}[${third_name}] >= 64u64 { assert(false) }\n        ${registers_name}[${first_name}] = ${registers_name}[${second_name}] >> ${registers_name}[${third_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_add() {
+        "${three_register_guard}${registers_name}[${first_name}] = (${registers_name}[${second_name}].to_i64() + ${registers_name}[${third_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_sub() {
+        "${three_register_guard}${registers_name}[${first_name}] = (${registers_name}[${second_name}].to_i64() - ${registers_name}[${third_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_mul() {
+        "${three_register_guard}${registers_name}[${first_name}] = (${registers_name}[${second_name}].to_i64() * ${registers_name}[${third_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_div() {
+        "${three_register_guard}if ${registers_name}[${third_name}] == 0u64 { assert(false) }\n        ${registers_name}[${first_name}] = (${registers_name}[${second_name}].to_i64() / ${registers_name}[${third_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_rem() {
+        "${three_register_guard}if ${registers_name}[${third_name}] == 0u64 { assert(false) }\n        ${registers_name}[${first_name}] = (${registers_name}[${second_name}].to_i64() % ${registers_name}[${third_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_lt() || kind == fibrin.modules.vm.vm_opcode_signed_le() || kind == fibrin.modules.vm.vm_opcode_signed_gt() || kind == fibrin.modules.vm.vm_opcode_signed_ge() {
+        let comparison = if kind == fibrin.modules.vm.vm_opcode_signed_lt() { "<" }
+            else if kind == fibrin.modules.vm.vm_opcode_signed_le() { "<=" }
+            else if kind == fibrin.modules.vm.vm_opcode_signed_gt() { ">" }
+            else { ">=" }
+        "${three_register_guard}${registers_name}[${first_name}] = if ${registers_name}[${second_name}].to_i64() ${comparison} ${registers_name}[${third_name}].to_i64() { 1u64 } else { 0u64 }; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_neg() {
+        "${two_register_guard}${registers_name}[${first_name}] = (-${registers_name}[${second_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_shift_right() {
+        "${three_register_guard}if ${registers_name}[${third_name}] >= 64u64 { assert(false) }\n        ${registers_name}[${first_name}] = (${registers_name}[${second_name}].to_i64() >> ${registers_name}[${third_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_signed_shift_left() {
+        "${three_register_guard}if ${registers_name}[${third_name}] >= 64u64 { assert(false) }\n        ${registers_name}[${first_name}] = (${registers_name}[${second_name}].to_i64() << ${registers_name}[${third_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_add() {
+        "${two_register_read_guard}${registers_name}[${first_name}] = ${registers_name}[${first_name}] + ${registers_name}[${second_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_sub() {
+        "${two_register_read_guard}${registers_name}[${first_name}] = ${registers_name}[${first_name}] - ${registers_name}[${second_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_mul() {
+        "${two_register_read_guard}${registers_name}[${first_name}] = ${registers_name}[${first_name}] * ${registers_name}[${second_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_div() {
+        "${two_register_read_guard}if ${registers_name}[${second_name}] == 0u64 { assert(false) }\n        ${registers_name}[${first_name}] = ${registers_name}[${first_name}] / ${registers_name}[${second_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_rem() {
+        "${two_register_read_guard}if ${registers_name}[${second_name}] == 0u64 { assert(false) }\n        ${registers_name}[${first_name}] = ${registers_name}[${first_name}] % ${registers_name}[${second_name}]; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_signed_add() {
+        "${two_register_read_guard}${registers_name}[${first_name}] = (${registers_name}[${first_name}].to_i64() + ${registers_name}[${second_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_signed_sub() {
+        "${two_register_read_guard}${registers_name}[${first_name}] = (${registers_name}[${first_name}].to_i64() - ${registers_name}[${second_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_signed_mul() {
+        "${two_register_read_guard}${registers_name}[${first_name}] = (${registers_name}[${first_name}].to_i64() * ${registers_name}[${second_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_signed_div() {
+        "${two_register_read_guard}if ${registers_name}[${second_name}].to_i64() == 0i64 { assert(false) }\n        ${registers_name}[${first_name}] = (${registers_name}[${first_name}].to_i64() / ${registers_name}[${second_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_update_signed_rem() {
+        "${two_register_read_guard}if ${registers_name}[${second_name}].to_i64() == 0i64 { assert(false) }\n        ${registers_name}[${first_name}] = (${registers_name}[${first_name}].to_i64() % ${registers_name}[${second_name}].to_i64()).to_u64(); ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind >= fibrin.modules.vm.vm_opcode_eq() && kind <= fibrin.modules.vm.vm_opcode_ge() {
+        let comparison = if kind == fibrin.modules.vm.vm_opcode_eq() { "==" }
+            else if kind == fibrin.modules.vm.vm_opcode_ne() { "!=" }
+            else if kind == fibrin.modules.vm.vm_opcode_lt() { "<" }
+            else if kind == fibrin.modules.vm.vm_opcode_le() { "<=" }
+            else if kind == fibrin.modules.vm.vm_opcode_gt() { ">" }
+            else { ">=" }
+        "${three_register_guard}${registers_name}[${first_name}] = if ${registers_name}[${second_name}] ${comparison} ${registers_name}[${third_name}] { 1u64 } else { 0u64 }; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_and() || kind == fibrin.modules.vm.vm_opcode_or() {
+        let boolean_op = if kind == fibrin.modules.vm.vm_opcode_and() { "&&" } else { "||" }
+        "${three_register_guard}${registers_name}[${first_name}] = if ${registers_name}[${second_name}] != 0u64 ${boolean_op} ${registers_name}[${third_name}] != 0u64 { 1u64 } else { 0u64 }; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_not() {
+        "${two_register_guard}${registers_name}[${first_name}] = if ${registers_name}[${second_name}] == 0u64 { 1u64 } else { 0u64 }; ${initialized_name}[${first_name}] = true; ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_check_width() {
+        "${first_initialized_guard}if (${second_name} != 8u64 && ${second_name} != 16u64 && ${second_name} != 32u64) || ${third_name} > 1u64 { assert(false) }\n        if ${third_name} == 0u64 { if ${registers_name}[${first_name}] >= (1u64 << ${second_name}) { assert(false) } } else { let signed_limit = (1u64 << (${second_name} - 1u64)).to_i64(); let signed_value = ${registers_name}[${first_name}].to_i64(); if signed_value < -signed_limit || signed_value >= signed_limit { assert(false) } }\n        ${pc_name} = ${next_name}"
+    } else if kind == fibrin.modules.vm.vm_opcode_jump_false() {
+        "if ${first_name} >= ${registers_name}.len() || !${initialized_name}[${first_name}] || ${second_name} >= ${instruction_count} { assert(false) }\n        ${pc_name} = if ${registers_name}[${first_name}] == 0u64 { ${second_name} } else { ${next_name} }"
+    } else if kind == fibrin.modules.vm.vm_opcode_jump() {
+        "${jump_target_guard}${pc_name} = ${first_name}"
+    } else {
+        "${first_initialized_guard}break ${registers_name}[${first_name}]"
+    }
+}
+
+priv fn vm_runtime_source(
+    helper_name: str,
+    module_name: str,
+    seed: u64,
+    dispatch_order: [u64],
+    mut names: NameAllocator,
+) -> str {
+    let code_name = fresh_name(mut names, .Generated)
+    let encoded_name = fresh_name(mut names, .Generated)
+    let decode_index_name = fresh_name(mut names, .Generated)
+    let expected_word_count_name = fresh_name(mut names, .Generated)
+    let instruction_count_name = fresh_name(mut names, .Generated)
+    let step_limit_name = fresh_name(mut names, .Generated)
+    let step_count_name = fresh_name(mut names, .Generated)
+    let decode_char_name = fresh_name(mut names, .Generated)
+    let decode_digit_name = fresh_name(mut names, .Generated)
+    let decode_acc_name = fresh_name(mut names, .Generated)
+    let decode_bits_name = fresh_name(mut names, .Generated)
+    let decode_word_name = fresh_name(mut names, .Generated)
+    let decode_byte_count_name = fresh_name(mut names, .Generated)
+    let decode_byte_name = fresh_name(mut names, .Generated)
+    let args_name = fresh_name(mut names, .Generated)
+    let count_name = fresh_name(mut names, .Generated)
+    let key_name = fresh_name(mut names, .Generated)
+    let stride_name = fresh_name(mut names, .Generated)
+    let mapping_name = fresh_name(mut names, .Generated)
+    let registers_name = fresh_name(mut names, .Generated)
+    let initialized_name = fresh_name(mut names, .Generated)
+    let pc_name = fresh_name(mut names, .Generated)
+    let opcode_name = fresh_name(mut names, .Generated)
+    let first_name = fresh_name(mut names, .Generated)
+    let second_name = fresh_name(mut names, .Generated)
+    let third_name = fresh_name(mut names, .Generated)
+    let next_name = fresh_name(mut names, .Generated)
+    let word_base_name = fresh_name(mut names, .Generated)
+    let opcode_key_name = fresh_name(mut names, .Generated)
+    let first_key_name = fresh_name(mut names, .Generated)
+    let second_key_name = fresh_name(mut names, .Generated)
+    let third_key_name = fresh_name(mut names, .Generated)
+    let next_key_name = fresh_name(mut names, .Generated)
+    let decoded_name = fresh_name(mut names, .Generated)
+    let stream_helper_name = fresh_name(mut names, .Generated)
+    let stream_key_name = fresh_name(mut names, .Generated)
+    let stream_stride_name = fresh_name(mut names, .Generated)
+    let stream_position_name = fresh_name(mut names, .Generated)
+    let stream_position_component = fresh_name(mut names, .Generated)
+    let stream_stride_component = fresh_name(mut names, .Generated)
+    let stream_key_component = fresh_name(mut names, .Generated)
+    let stream_first = fresh_name(mut names, .Generated)
+    let stream_second = fresh_name(mut names, .Generated)
+    let stream_variant = seed % 4u64
+    let record_width = vm_record_width(seed)
+    let record_layout = vm_record_layout(seed)
+    let decoy_checks: str = ""
+    for slot in 0..record_width {
+        let semantic_slot: bool = false
+        for field in 0..record_layout.len() {
+            if record_layout[field] == slot { semantic_slot = true; break }
+        }
+        if !semantic_slot {
+            decoy_checks.push("if ${code_name}[${word_base_name} + ${slot}u64] != ${stream_helper_name}(${key_name}, ${stride_name}, 3000000000u64 + ${word_base_name} + ${slot}u64) { assert(false) }\n        ")
+        }
+    }
+    let stream_mix = if stream_variant == 0u64 {
+        "let ${stream_first}: u64 = ((${stream_position_component} * ${stream_stride_component}) + ${stream_key_component}) % modulus\n    let ${stream_second}: u64 = ((((${stream_first} * ${stream_first}) % modulus) + ((${stream_key_component} * ${stream_key_component}) % modulus)) + ${stream_stride_component}) % modulus\n    (((${stream_second} * ${stream_second}) % modulus) + ((${stream_stride_component} * ${stream_stride_component}) % modulus) + ${stream_key_component}) % modulus"
+    } else if stream_variant == 1u64 {
+        "let ${stream_first}: u64 = ((${stream_position_component} + ${stream_key_component}) * (${stream_stride_component} + 1u64)) % modulus\n    let ${stream_second}: u64 = ((((${stream_first} * ${stream_first}) % modulus) + ((${stream_position_component} * ${stream_position_component}) % modulus)) + ${stream_key_component}) % modulus\n    (((${stream_second} * ${stream_stride_component}) % modulus) + (${stream_key_component} ^ ${stream_position_component})) % modulus"
+    } else if stream_variant == 2u64 {
+        "let ${stream_first}: u64 = ((((${stream_position_component} * ${stream_position_component}) % modulus) + ${stream_stride_component}) % modulus)\n    let ${stream_second}: u64 = (${stream_first} + ((${stream_key_component} * ${stream_key_component}) % modulus)) % modulus\n    (((${stream_second} * (${stream_stride_component} + 1u64)) % modulus) + (${stream_key_component} ^ (${stream_position_component} + 1u64))) % modulus"
+    } else {
+        "let ${stream_first}: u64 = ((${stream_position_component} * ${stream_stride_component}) + ${stream_key_component}) % modulus\n    let ${stream_second}: u64 = ((((${stream_first} * ${stream_first}) % modulus) + ((${stream_position_component} * ${stream_key_component}) % modulus)) + ((${stream_stride_component} * ${stream_stride_component}) % modulus)) % modulus\n    ((((${stream_second} * ${stream_second}) % modulus) + (${stream_position_component} ^ ${stream_stride_component})) + ${stream_key_component}) % modulus"
+    }
+    let stream_helper_source = "priv fn ${stream_helper_name}(${stream_key_name}: u64, ${stream_stride_name}: u64, ${stream_position_name}: u64) -> u64 {\n    let modulus: u64 = 2147483647u64\n    let ${stream_position_component}: u64 = ${stream_position_name} % modulus\n    let ${stream_stride_component}: u64 = ${stream_stride_name} % modulus\n    let ${stream_key_component}: u64 = ${stream_key_name} % modulus\n    ${stream_mix}\n}\n"
+    // This is a generated identifier for a typed parameter, not a numeric literal.
+    let expected_words = expected_word_count_name.clone()
+    let expected_encoded_chars = "((${expected_word_count_name} * 64u64 + 5u64) / 6u64)"
+    let modulus = 2147483647u64
+    let runtime_key = vm_seed_fold(seed, modulus, 48271u64, 69621u64)
+    let runtime_stride = vm_stream_stride(seed)
+    let runtime_mapping = vm_opcode_mapping_text(seed, dispatch_order)
+    // Size-scale the instruction budget without allowing the multiplication to overflow.
+    let decode_source = "    if ${expected_word_count_name} == 0u64 || ${expected_word_count_name} > 8000000u64 { assert(false) }\n    if ${encoded_name}.len() != ${expected_encoded_chars} || ${encoded_name}.len() % 4u64 == 1u64 { assert(false) }\n    let ${code_name}: Vec<u64> = []\n    let ${decode_acc_name}: u64 = 0u64\n    let ${decode_bits_name}: u64 = 0u64\n    let ${decode_word_name}: u64 = 0u64\n    let ${decode_byte_count_name}: u64 = 0u64\n    for ${decode_index_name} in 0..${encoded_name}.len() {\n        let ${decode_char_name} = ${encoded_name}.byte(${decode_index_name})\n        let ${decode_digit_name}: u64 = if ${decode_char_name} >= 'A' && ${decode_char_name} <= 'Z' { ${decode_char_name}.to_u64() - 65u64 }\n            else if ${decode_char_name} >= 'a' && ${decode_char_name} <= 'z' { ${decode_char_name}.to_u64() - 71u64 }\n            else if ${decode_char_name} >= '0' && ${decode_char_name} <= '9' { ${decode_char_name}.to_u64() + 4u64 }\n            else if ${decode_char_name} == '-' { 62u64 }\n            else if ${decode_char_name} == '_' { 63u64 }\n            else { assert(false); 0u64 }\n        ${decode_acc_name} = (${decode_acc_name} << 6u64) | ${decode_digit_name}\n        ${decode_bits_name} += 6u64\n        if ${decode_bits_name} >= 8u64 {\n            ${decode_bits_name} -= 8u64\n            let ${decode_byte_name}: u64 = (${decode_acc_name} >> ${decode_bits_name}) & 255u64\n            ${decode_word_name} = ${decode_word_name} | (${decode_byte_name} << (${decode_byte_count_name} * 8u64))\n            ${decode_byte_count_name} += 1u64\n            ${decode_acc_name} = ${decode_acc_name} & ((1u64 << ${decode_bits_name}) - 1u64)\n            if ${decode_byte_count_name} == 8u64 {\n                ${code_name}.push(${decode_word_name})\n                ${decode_word_name} = 0u64\n                ${decode_byte_count_name} = 0u64\n            }\n        }\n    }\n    if ${decode_byte_count_name} != 0u64 || ${decode_acc_name} != 0u64 || (${decode_bits_name} != 0u64 && ${decode_bits_name} != 2u64 && ${decode_bits_name} != 4u64) { assert(false) }\n    if ${code_name}.len() != ${expected_words} { assert(false) }\n"
+    let prefix = if module_name == "" { "" } else { "\nnamespace ${module_name}\n" }
+    let source = "${prefix}\n${stream_helper_source}\npub fn ${helper_name}(${encoded_name}: view str, ${args_name}: [u64], ${count_name}: u64, ${expected_word_count_name}: u64) -> u64 {\n    let ${key_name}: u64 = ${runtime_key}u64\n    let ${stride_name}: u64 = ${runtime_stride}u64\n    let ${mapping_name}: [u64] = ${runtime_mapping}\n${decode_source}    if ${count_name} == 0u64 || ${count_name} > 65536u64 || ${code_name}.len() < ${record_width}u64 || ${code_name}.len() % ${record_width}u64 != 0u64 || ${mapping_name}.len() != ${dispatch_order.len()}u64 { assert(false) }\n    let ${instruction_count_name}: u64 = ${code_name}.len() / ${record_width}u64\n    if ${instruction_count_name} == 0u64 || ${instruction_count_name} > 1000000u64 { assert(false) }\n    let ${step_limit_name}: u64 = if ${instruction_count_name} > 1510u64 { 100000000u64 } else { 1000000u64 + ${instruction_count_name} * 65536u64 }\n    let ${step_count_name}: u64 = 0u64\n    let ${registers_name}: Vec<u64> = Vec.filled(${count_name}, 0u64)\n    let ${initialized_name}: Vec<bool> = Vec.filled<bool>(${count_name}, false)\n    let ${pc_name}: u64 = 0u64\n    loop {\n        if ${step_count_name} >= ${step_limit_name} { assert(false) }\n        ${step_count_name} += 1u64\n        if ${pc_name} >= ${instruction_count_name} { assert(false) }\n        let ${word_base_name}: u64 = ${pc_name} * ${record_width}u64\n        ${decoy_checks}        let ${opcode_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[0]}u64)\n        let ${first_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[1]}u64)\n        let ${second_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[2]}u64)\n        let ${third_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[3]}u64)\n        let ${next_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[4]}u64)\n        let ${opcode_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[0]}u64] ^ ${opcode_key_name}\n        let ${first_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[1]}u64] ^ ${first_key_name}\n        let ${second_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[2]}u64] ^ ${second_key_name}\n        let ${third_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[3]}u64] ^ ${third_key_name}\n        let ${next_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[4]}u64] ^ ${next_key_name}\n        if ${next_name} >= ${code_name}.len() / ${record_width}u64 { assert(false) }\n"
+    let match_dispatch = seed % 2u64 == 1u64
+    if dispatch_order.len() == 0u64 { return "" }
+    if match_dispatch {
+        for position in 0..dispatch_order.len() {
+            let kind = dispatch_order[position]
+            let condition = "${opcode_name} == (${mapping_name}[${position}u64] ^ ${stream_helper_name}(${key_name}, ${stride_name}, 2000000000u64 + ${kind}u64))"
+            if position == 0u64 {
+                source.push("        let ${decoded_name}: u64 = if ${condition} { ${position}u64 }\n")
+            } else {
+                source.push("        else if ${condition} { ${position}u64 }\n")
+            }
+        }
+        source.push("        else { std.u64.MAX }\n        match ${decoded_name} {\n")
+    }
+    for position in 0..dispatch_order.len() {
+        let kind = dispatch_order[position]
+        let instruction = vm_runtime_instruction(
+            kind,
+            VmRuntimeNames {
+                code: code_name.clone(),
+                registers: registers_name.clone(),
+                args: args_name.clone(),
+                pc: pc_name.clone(),
+                first: first_name.clone(),
+                second: second_name.clone(),
+                third: third_name.clone(),
+                next: next_name.clone(),
+                initialized: initialized_name.clone(),
+            },
+            record_width,
+        )
+        if match_dispatch {
+            source.push("            ${position}u64 => { ${instruction} }\n")
+        } else if position == 0u64 {
+            source.push("        if ${opcode_name} == (${mapping_name}[${position}u64] ^ ${stream_helper_name}(${key_name}, ${stride_name}, 2000000000u64 + ${kind}u64)) { ${instruction} }\n")
+        } else {
+            source.push("        else if ${opcode_name} == (${mapping_name}[${position}u64] ^ ${stream_helper_name}(${key_name}, ${stride_name}, 2000000000u64 + ${kind}u64)) { ${instruction} }\n")
+        }
+    }
+    if match_dispatch {
+        source.push("            _ => assert(false),\n        }\n")
+    } else {
+        source.push("        else { assert(false) }\n")
+    }
+    source.push("    }\n}\n")
+    source
+}
+
+

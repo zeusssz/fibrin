@@ -128,6 +128,13 @@ priv fn lex_quoted(source: str, start: u64, quote: u8, triple: bool) -> (u64, bo
     fail lex_error(start, "unterminated string or character literal")
 }
 
+priv fn raw_string_has_opener(source: str, start: u64) -> bool {
+    if start >= source.len() || source.byte(start) != 'r' { return false }
+    let quote_at = start + 1u64
+    while quote_at < source.len() && source.byte(quote_at) == '#' { quote_at += 1u64 }
+    quote_at < source.len() && source.byte(quote_at) == '"'
+}
+
 priv fn lex_raw_string(source: str, start: u64) -> Option<u64> {
     let n = source.len()
     if start + 1 >= n || source.byte(start) != 'r' { return .None }
@@ -230,6 +237,9 @@ pub fn lex(source: str) -> Lexed fails { FrontendError } {
                 at = end
                 continue
             }
+            if raw_string_has_opener(source, at) {
+                fail lex_error(at, "unterminated raw string literal")
+            }
             if at + 2 < source.len() && source.byte(at + 1) == '#' && alpha(source.byte(at + 2)) {
                 let end = at + 3
                 while end < source.len() && word_tail(source.byte(end)) { end += 1 }
@@ -298,6 +308,19 @@ test "lexer ignores comments and keeps quoted text atomic" {
     assert result.tokens.len() == 15
     assert result.tokens[8].kind is .String
     assert result.tokens[8].interpolated == false
+}
+
+test "lexer rejects unterminated raw strings without reinterpreting their contents" {
+    let failed = try {
+        let _ = lex("let value = r#\"raw text\" tail")?
+        false
+    } catch {
+        FrontendError { kind: .Lex, .. } => true
+        FrontendError { .. } => false
+    }
+    assert failed
+    let raw_identifier = lex("let value = r#type")?
+    assert raw_identifier.tokens[3].kind is .Word
 }
 
 test "lexer records interpolation and rejects unclosed delimiters" {

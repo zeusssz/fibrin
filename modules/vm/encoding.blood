@@ -1,0 +1,639 @@
+namespace fibrin
+
+priv fn vm_gcd(left: u64, right: u64) -> u64 {
+    let a = left
+    let b = right
+    while b != 0u64 {
+        let remainder = a % b
+        a = b
+        b = remainder
+    }
+    a
+}
+
+priv fn vm_register_multiplier(count: u64, seed: u64) -> u64 {
+    if count <= 1u64 { return 1u64 }
+    let candidate = (seed % (count - 1u64)) + 1u64
+    while vm_gcd(candidate, count) != 1u64 {
+        candidate += 1u64
+        if candidate >= count { candidate = 1u64 }
+    }
+    candidate
+}
+
+priv fn vm_physical_register(
+    register: u64,
+    count: u64,
+    rotation: u64,
+    multiplier: u64,
+) -> u64 {
+    if count <= 1u64 { return 0u64 }
+    (((register * multiplier) % count) + rotation) % count
+}
+
+priv fn vm_seed_fold(seed: u64, modulus: u64, first_multiplier: u64, second_multiplier: u64) -> u64 {
+    // Fold both halves of the caller's u64 seed into a bounded state without
+    // overflowing Blood's checked integer arithmetic.
+    let span = modulus - 1u64
+    let low = seed % span
+    let high = (seed / span) % span
+    let first = (low * first_multiplier) % span
+    let second = (high * second_multiplier) % span
+    ((first + second) % span) + 1u64
+}
+
+priv fn vm_function_encoding_seed(
+    seed: u64,
+    source_start: u64,
+    source_end: u64,
+) -> u64 {
+    let modulus = 2147483646u64
+    let start_component = (source_start % 1000003u64) * 2u64
+    let end_component = (source_end % 1000033u64) * 2u64
+    let offset = (start_component + end_component + 2u64) % modulus
+    let derived = (vm_seed_fold(seed, modulus, 48271u64, 69621u64) + offset) % modulus
+    // The low seed bit selects the emitted dispatcher shape. Preserve it
+    // explicitly after mixing the full seed and function source span.
+    if derived % 2u64 == seed % 2u64 { derived }
+    else if derived + 1u64 < modulus { derived + 1u64 }
+    else { derived - 1u64 }
+}
+
+priv fn vm_namespace_encoding_seed(seed: u64, module_name: str) -> u64 {
+    let modulus = 2147483646u64
+    let state = vm_seed_fold(seed, modulus, 48271u64, 69621u64)
+    for index in 0..module_name.len() {
+        state = ((state * 131u64) + module_name.byte(index).to_u64() + 1u64) % modulus
+    }
+    vm_function_encoding_seed(state, 0u64, 0u64)
+}
+
+priv fn vm_opcode_permutation(seed: u64) -> Vec<u64> {
+    // A complete seeded permutation feeds the sparse namespace dispatcher.
+    let mapping: Vec<u64> = []
+    for opcode in 0..fibrin.modules.vm.vm_opcode_count() { mapping.push(opcode) }
+    let modulus = 2147483646u64
+    let state = vm_seed_fold(seed, modulus, 48271u64, 69621u64)
+    let i = mapping.len()
+    while i > 1u64 {
+        i -= 1u64
+        state = (state * 48271u64) % modulus
+        let j = state % (i + 1u64)
+        let temporary = mapping[i]
+        mapping[i] = mapping[j]
+        mapping[j] = temporary
+    }
+    mapping
+}
+
+priv fn vm_opcode_decode(encoded: u64, mapping: [u64]) -> u64 {
+    for opcode in 0..mapping.len() {
+        if mapping[opcode] == encoded { return opcode }
+    }
+    std.u64.MAX
+}
+
+priv fn vm_dispatch_order(seed: u64) -> Vec<u64> {
+    vm_opcode_permutation(seed ^ 7331u64)
+}
+
+priv fn vm_used_opcodes(program: VmProgram) -> Vec<u64> {
+    let used = Vec.filled<bool>(fibrin.modules.vm.vm_opcode_count(), false)
+    for instruction in program.instructions {
+        if instruction.opcode < fibrin.modules.vm.vm_opcode_count() {
+            used[instruction.opcode] = true
+        }
+    }
+    let result: Vec<u64> = []
+    for opcode in 0..fibrin.modules.vm.vm_opcode_count() {
+        if used[opcode] { result.push(opcode) }
+    }
+    result
+}
+
+priv fn vm_dispatch_order_for(seed: u64, used_opcodes: [u64]) -> Vec<u64> {
+    let included = Vec.filled<bool>(fibrin.modules.vm.vm_opcode_count(), false)
+    for opcode in used_opcodes {
+        if opcode < fibrin.modules.vm.vm_opcode_count() { included[opcode] = true }
+    }
+    let shuffled = vm_opcode_permutation(seed ^ 7331u64)
+    let result: Vec<u64> = []
+    for opcode in shuffled {
+        if included[opcode] { result.push(opcode) }
+    }
+    result
+}
+
+priv fn vm_opcode_mapping_text(seed: u64, dispatch_order: [u64]) -> str {
+    let modulus = 2147483647u64
+    let key = vm_seed_fold(seed, modulus, 48271u64, 69621u64)
+    let stride = vm_stream_stride(seed)
+    let opcode_mapping = vm_opcode_permutation(seed)
+    let output = "["
+    for i in 0..dispatch_order.len() {
+        let opcode = dispatch_order[i]
+        let mask = vm_stream_key(key, stride, 2000000000u64 + opcode)
+        output.push("${opcode_mapping[opcode] ^ mask}u64,")
+    }
+    output.push("]")
+    output
+}
+
+priv fn vm_stream_stride(seed: u64) -> u64 {
+    let modulus = 2147483647u64
+    let folded = vm_seed_fold(seed, modulus, 69621u64, 48271u64)
+    // Carry a two-bit algorithm selector without adding another visible
+    // parameter to every encoded record. The modulus is odd, so align then
+    // correct the single possible out-of-range value.
+    let selected = (folded - folded % 4u64) + seed % 4u64
+    // Keep the selector in the low two bits, but never emit a zero stride:
+    // stream family zero uses the stride as its position multiplier, so zero
+    // would collapse every position to the same mask.
+    if selected == 0u64 { 4u64 }
+    else if selected >= modulus { selected - 4u64 }
+    else { selected }
+}
+
+priv fn vm_stream_key(key: u64, stride: u64, position: u64) -> u64 {
+    let modulus = 2147483647u64
+    let position_component = position % modulus
+    let stride_component = stride % modulus
+    let key_component = key % modulus
+    let variant = stride % 4u64
+    if variant == 0u64 {
+        let first = ((position_component * stride_component) + key_component) % modulus
+        let second = (((first * first) % modulus) + ((key_component * key_component) % modulus) + stride_component) % modulus
+        return (((second * second) % modulus) + ((stride_component * stride_component) % modulus) + key_component) % modulus
+    }
+    if variant == 1u64 {
+        let first = ((position_component + key_component) * (stride_component + 1u64)) % modulus
+        let second = (((first * first) % modulus) + ((position_component * position_component) % modulus) + key_component) % modulus
+        return (((second * stride_component) % modulus) + (key_component ^ position_component)) % modulus
+    }
+    if variant == 2u64 {
+        let first = (((position_component * position_component) % modulus) + stride_component) % modulus
+        let second = (first + ((key_component * key_component) % modulus)) % modulus
+        return (((second * (stride_component + 1u64)) % modulus) +
+            (key_component ^ (position_component + 1u64))) % modulus
+    }
+    let first = ((position_component * stride_component) + key_component) % modulus
+    let second = (((first * first) % modulus) + ((position_component * key_component) % modulus) +
+        ((stride_component * stride_component) % modulus)) % modulus
+    (((second * second) % modulus) + (position_component ^ stride_component) + key_component) % modulus
+}
+
+priv fn vm_register_operand(opcode: u64, operand: u64) -> bool {
+    if opcode == fibrin.modules.vm.vm_opcode_jump() { return false }
+    if opcode == fibrin.modules.vm.vm_opcode_load_param() || opcode == fibrin.modules.vm.vm_opcode_load_const() ||
+        opcode == fibrin.modules.vm.vm_opcode_return() || opcode == fibrin.modules.vm.vm_opcode_check_width()
+    {
+        return operand == 0
+    }
+    if opcode == fibrin.modules.vm.vm_opcode_not() || opcode == fibrin.modules.vm.vm_opcode_signed_neg() { return operand < 2 }
+    if opcode == fibrin.modules.vm.vm_opcode_jump_false() { return operand == 0 }
+    if opcode >= fibrin.modules.vm.vm_opcode_update_add() && opcode <= fibrin.modules.vm.vm_opcode_update_signed_rem() {
+        return operand < 2u64
+    }
+    if opcode == fibrin.modules.vm.vm_opcode_load_local() || opcode == fibrin.modules.vm.vm_opcode_store_local() {
+        return operand < 2
+    }
+    (opcode >= fibrin.modules.vm.vm_opcode_add() && opcode <= fibrin.modules.vm.vm_opcode_or() ||
+        opcode == fibrin.modules.vm.vm_opcode_div() || opcode == fibrin.modules.vm.vm_opcode_rem() ||
+        (opcode >= fibrin.modules.vm.vm_opcode_bit_xor() && opcode <= fibrin.modules.vm.vm_opcode_shift_right()) ||
+        (opcode >= fibrin.modules.vm.vm_opcode_signed_add() && opcode <= fibrin.modules.vm.vm_opcode_signed_ge()) ||
+        opcode == fibrin.modules.vm.vm_opcode_signed_shift_right() || opcode == fibrin.modules.vm.vm_opcode_signed_shift_left()) && operand < 3
+}
+
+priv fn vm_encoded_operand(
+    instruction: VmInstruction,
+    operand: u64,
+    register_count: u64,
+    rotation: u64,
+    multiplier: u64,
+) -> u64 {
+    let value = if operand == 0 { instruction.a }
+        else if operand == 1 { instruction.b }
+        else { instruction.c }
+    if vm_register_operand(instruction.opcode, operand) {
+        return vm_physical_register(value, register_count, rotation, multiplier)
+    }
+    value
+}
+
+priv fn vm_instruction_order(seed: u64, count: u64) -> Vec<u64> {
+    // Physical slot zero remains the entry point. All other logical instructions
+    // are shuffled independently for each function encoding seed.
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    if count <= 2u64 { return order }
+    let modulus = 2147483646u64
+    let state = vm_seed_fold(seed, modulus, 69621u64, 48271u64)
+    let i = count
+    while i > 1u64 {
+        i -= 1u64
+        state = (state * 48271u64) % modulus
+        let j = state % (i + 1u64)
+        let temporary = order[i]
+        order[i] = order[j]
+        order[j] = temporary
+    }
+    let entry_slot: u64 = 0u64
+    for i in 0..count {
+        if order[i] == 0u64 { entry_slot = i; break }
+    }
+    let first = order[0]
+    order[0] = order[entry_slot]
+    order[entry_slot] = first
+    order
+}
+
+priv fn vm_instruction_positions(order: [u64], count: u64) -> Vec<u64> {
+    let positions = Vec.filled<u64>(count, 0u64)
+    for physical in 0..count {
+        let logical = order[physical]
+        if logical < count { positions[logical] = physical }
+    }
+    positions
+}
+
+priv fn vm_record_width(seed: u64) -> u64 {
+    // Record widths vary by function. Widths above five carry decoy slots.
+    let selector = vm_seed_fold(seed ^ 1380011587u64, 2147483646u64, 48271u64, 69621u64)
+    5u64 + selector % 3u64
+}
+
+priv fn vm_record_layout(seed: u64) -> Vec<u64> {
+    // Each function gets a deterministic permutation of the record slots.
+    // Five slots carry opcode, A, B, C, and successor; any remaining slots are
+    // decoys. The runtime embeds only this function's selected offsets.
+    let width = vm_record_width(seed)
+    let slots: Vec<u64> = []
+    for field in 0..width { slots.push(field) }
+    let modulus = 2147483646u64
+    let state = vm_seed_fold(seed ^ 1195724627u64, modulus, 69621u64, 48271u64)
+    let i: u64 = slots.len()
+    while i > 1u64 {
+        i -= 1u64
+        state = (state * 48271u64) % modulus
+        let j = state % (i + 1u64)
+        let temporary = slots[i]
+        slots[i] = slots[j]
+        slots[j] = temporary
+    }
+    let layout: Vec<u64> = []
+    for field in 0..5u64 { layout.push(slots[field]) }
+    layout
+}
+
+priv fn vm_encode_words(program: VmProgram, seed: u64) -> Vec<u64> {
+    let modulus = 2147483647u64
+    let key = vm_seed_fold(seed, modulus, 48271u64, 69621u64)
+    let stride = vm_stream_stride(seed)
+    let opcode_mapping = vm_opcode_permutation(seed)
+    let instruction_count = program.instructions.len()
+    let register_count = if program.register_count == 0u64 { 1u64 } else { program.register_count }
+    let rotation = seed % register_count
+    let register_multiplier = vm_register_multiplier(register_count, seed / 13u64 + 1u64)
+    let order = vm_instruction_order(seed, instruction_count)
+    let positions = vm_instruction_positions(order.view_of(), instruction_count)
+    let record_width = vm_record_width(seed)
+    let layout = vm_record_layout(seed)
+    let output = Vec.filled<u64>(instruction_count * record_width, 0u64)
+    // Fill unused physical slots with independent deterministic decoys before
+    // writing the five semantic fields for each instruction.
+    for position in 0..output.len() {
+        output[position] = vm_stream_key(key, stride, 3000000000u64 + position)
+    }
+    for physical in 0..instruction_count {
+        let logical = order[physical]
+        let instruction = program.instructions[logical]
+        let word = physical * record_width
+        let opcode_word = word + layout[0]
+        let encoded_opcode = opcode_mapping[instruction.opcode] ^ vm_stream_key(key, stride, opcode_word)
+        output[opcode_word] = encoded_opcode
+        for operand in 0..3u64 {
+            let value = if instruction.opcode == fibrin.modules.vm.vm_opcode_jump() && operand == 0u64 {
+                positions[instruction.a]
+            } else if instruction.opcode == fibrin.modules.vm.vm_opcode_jump_false() && operand == 1u64 {
+                positions[instruction.b]
+            } else {
+                vm_encoded_operand(
+                    instruction,
+                    operand,
+                    register_count,
+                    rotation,
+                    register_multiplier,
+                )
+            }
+            let field_word = word + layout[operand + 1u64]
+            output[field_word] = value ^ vm_stream_key(key, stride, field_word)
+        }
+        let next_logical = if logical + 1u64 < instruction_count { logical + 1u64 } else { 0u64 }
+        let next_physical = positions[next_logical]
+        let next_word = word + layout[4]
+        output[next_word] = next_physical ^ vm_stream_key(key, stride, next_word)
+    }
+    output
+}
+
+priv fn vm_inverse_register_multiplier(count: u64, multiplier: u64) -> u64 {
+    if count <= 1u64 { return 1u64 }
+    let candidate: u64 = 1u64
+    while candidate < count {
+        if (candidate * multiplier) % count == 1u64 { return candidate }
+        candidate += 1u64
+    }
+    0u64
+}
+
+priv fn vm_logical_register(
+    physical: u64,
+    count: u64,
+    rotation: u64,
+    inverse_multiplier: u64,
+) -> u64 {
+    if count <= 1u64 { return 0u64 }
+    let unrotated = (physical + count - rotation) % count
+    (unrotated * inverse_multiplier) % count
+}
+
+priv fn vm_program_encoding_round_trips(program: VmProgram, seed: u64) -> bool {
+    let words = vm_encode_words(program, seed)
+    let instruction_count = program.instructions.len()
+    if words.len() != instruction_count * vm_record_width(seed) { return false }
+    let decoded = vm_decode_words(
+        words.view_of(),
+        instruction_count,
+        program.register_count,
+        seed,
+    )
+    if decoded.reason != "" || decoded.instructions.len() != instruction_count {
+        return false
+    }
+    for i in 0..instruction_count {
+        let original = program.instructions[i]
+        let restored = decoded.instructions[i]
+        if original.opcode != restored.opcode || original.a != restored.a ||
+            original.b != restored.b || original.c != restored.c
+        {
+            return false
+        }
+    }
+    vm_verify_program(decoded, vm_program_parameter_bound(program)) == ""
+}
+
+priv fn vm_program_parameter_bound(program: VmProgram) -> u64 {
+    let maximum: u64 = 0u64
+    for instruction in program.instructions {
+        if instruction.opcode == fibrin.modules.vm.vm_opcode_load_param() && instruction.b + 1u64 > maximum {
+            maximum = instruction.b + 1u64
+        }
+    }
+    maximum
+}
+
+priv fn vm_decode_words(
+    words: [u64],
+    instruction_count: u64,
+    register_count: u64,
+    seed: u64,
+) -> VmProgram {
+    let record_width = vm_record_width(seed)
+    if instruction_count == 0u64 || register_count == 0u64 ||
+        words.len() != instruction_count * record_width
+    {
+        return VmProgram {
+            instructions: [],
+            symbol_registers: [],
+            register_count,
+            reason: "encoded bytecode has an invalid length or register count",
+        }
+    }
+    let modulus = 2147483647u64
+    let key = vm_seed_fold(seed, modulus, 48271u64, 69621u64)
+    let stride = vm_stream_stride(seed)
+    let opcode_mapping = vm_opcode_permutation(seed)
+    let rotation = seed % register_count
+    let register_multiplier = vm_register_multiplier(register_count, seed / 13u64 + 1u64)
+    let inverse_register_multiplier = vm_inverse_register_multiplier(register_count, register_multiplier)
+    if inverse_register_multiplier == 0u64 {
+        return VmProgram {
+            instructions: [],
+            symbol_registers: [],
+            register_count,
+            reason: "register permutation has no inverse",
+        }
+    }
+    let order = vm_instruction_order(seed, instruction_count)
+    let layout = vm_record_layout(seed)
+    // Every unused slot is a keyed decoy, not ignored padding. Reject changes
+    // to these words as well as changes to the semantic instruction fields.
+    for physical in 0..instruction_count {
+        let word = physical * record_width
+        for slot in 0..record_width {
+            let semantic_slot: bool = false
+            for field in 0..layout.len() {
+                if layout[field] == slot { semantic_slot = true; break }
+            }
+            if !semantic_slot {
+                let position = word + slot
+                let expected = vm_stream_key(key, stride, 3000000000u64 + position)
+                if words[position] != expected {
+                    return VmProgram {
+                        instructions: [],
+                        symbol_registers: [],
+                        register_count,
+                        reason: "encoded decoy slot failed integrity validation",
+                    }
+                }
+            }
+        }
+    }
+    let instructions = Vec.filled<VmInstruction>(
+        instruction_count,
+        VmInstruction { opcode: fibrin.modules.vm.vm_opcode_load_const(), a: 0u64, b: 0u64, c: 0u64 },
+    )
+    for physical in 0..instruction_count {
+        let logical = order[physical]
+        let word = physical * record_width
+        let opcode_word = word + layout[0]
+        let encoded_opcode = words[opcode_word] ^ vm_stream_key(key, stride, opcode_word)
+        let opcode = vm_opcode_decode(encoded_opcode, opcode_mapping.view_of())
+        if opcode >= fibrin.modules.vm.vm_opcode_count() {
+            return VmProgram {
+                instructions: [],
+                symbol_registers: [],
+                register_count,
+                reason: "encoded instruction has an invalid opcode",
+            }
+        }
+        let operands: Vec<u64> = []
+        for operand in 0..3u64 {
+            let field_word = word + layout[operand + 1u64]
+            let encoded = words[field_word] ^ vm_stream_key(key, stride, field_word)
+            let decoded = if opcode == fibrin.modules.vm.vm_opcode_jump() && operand == 0u64 {
+                if encoded >= instruction_count {
+                    return VmProgram {
+                        instructions: [],
+                        symbol_registers: [],
+                        register_count,
+                        reason: "encoded jump target is outside the instruction layout",
+                    }
+                }
+                order[encoded]
+            } else if opcode == fibrin.modules.vm.vm_opcode_jump_false() && operand == 1u64 {
+                if encoded >= instruction_count {
+                    return VmProgram {
+                        instructions: [],
+                        symbol_registers: [],
+                        register_count,
+                        reason: "encoded conditional target is outside the instruction layout",
+                    }
+                }
+                order[encoded]
+            } else if vm_register_operand(opcode, operand) {
+                if encoded >= register_count {
+                    return VmProgram {
+                        instructions: [],
+                        symbol_registers: [],
+                        register_count,
+                        reason: "encoded register is outside the register file",
+                    }
+                }
+                vm_logical_register(
+                    encoded,
+                    register_count,
+                    rotation,
+                    inverse_register_multiplier,
+                )
+            } else {
+                encoded
+            }
+            operands.push(decoded)
+        }
+        let next_word = word + layout[4]
+        let next_physical = words[next_word] ^ vm_stream_key(key, stride, next_word)
+        if next_physical >= instruction_count {
+            return VmProgram {
+                instructions: [],
+                symbol_registers: [],
+                register_count,
+                reason: "encoded successor is outside the instruction layout",
+            }
+        }
+        let next_logical = order[next_physical]
+        let expected_next = if logical + 1u64 < instruction_count { logical + 1u64 } else { 0u64 }
+        if next_logical != expected_next {
+            return VmProgram {
+                instructions: [],
+                symbol_registers: [],
+                register_count,
+                reason: "encoded fallthrough link does not match the logical successor",
+            }
+        }
+        instructions[logical] = VmInstruction {
+            opcode,
+            a: operands[0],
+            b: operands[1],
+            c: operands[2],
+        }
+    }
+    VmProgram {
+        instructions,
+        symbol_registers: [],
+        register_count,
+        reason: "",
+    }
+}
+
+priv fn vm_encode_program(program: VmProgram, seed: u64) -> str {
+    let words = vm_encode_words(program, seed)
+    let byte_count = words.len() * 8u64
+    let bytes: Vec<u64> = Vec.filled(byte_count, 0u64)
+    for word_index in 0..words.len() {
+        for byte_index in 0..8u64 {
+            bytes[word_index * 8u64 + byte_index] =
+                (words[word_index] >> (byte_index * 8u64)) & 255u64
+        }
+    }
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let output = "\""
+    let cursor: u64 = 0u64
+    while cursor < byte_count {
+        let first = bytes[cursor]
+        let second = if cursor + 1u64 < byte_count { bytes[cursor + 1u64] } else { 0u64 }
+        let third = if cursor + 2u64 < byte_count { bytes[cursor + 2u64] } else { 0u64 }
+        let packed = (first << 16u64) | (second << 8u64) | third
+        output.push(alphabet[((packed >> 18u64) & 63u64)..((packed >> 18u64) & 63u64) + 1u64])
+        output.push(alphabet[((packed >> 12u64) & 63u64)..((packed >> 12u64) & 63u64) + 1u64])
+        if cursor + 1u64 < byte_count {
+            let index = (packed >> 6u64) & 63u64
+            output.push(alphabet[index..index + 1u64])
+        }
+        if cursor + 2u64 < byte_count {
+            let index = packed & 63u64
+            output.push(alphabet[index..index + 1u64])
+        }
+        cursor += 3u64
+    }
+    output.push("\"")
+    output
+}
+
+
+
+priv fn vm_decode_word_string(encoded: str) -> Vec<u64> {
+    if encoded.len() % 4u64 == 1u64 { return [] }
+    let words: Vec<u64> = []
+    let accumulator: u64 = 0u64
+    let bits: u64 = 0u64
+    let word: u64 = 0u64
+    let byte_count: u64 = 0u64
+    for index in 0..encoded.len() {
+        let character = encoded.byte(index)
+        let digit: u64 = if character >= 'A' && character <= 'Z' { character.to_u64() - 65u64 }
+            else if character >= 'a' && character <= 'z' { character.to_u64() - 71u64 }
+            else if character >= '0' && character <= '9' { character.to_u64() + 4u64 }
+            else if character == '-' { 62u64 }
+            else if character == '_' { 63u64 }
+            else { return [] }
+        accumulator = (accumulator << 6u64) | digit
+        bits += 6u64
+        if bits >= 8u64 {
+            bits -= 8u64
+            let byte = (accumulator >> bits) & 255u64
+            word = word | (byte << (byte_count * 8u64))
+            byte_count += 1u64
+            accumulator = accumulator & ((1u64 << bits) - 1u64)
+            if byte_count == 8u64 {
+                words.push(word)
+                word = 0u64
+                byte_count = 0u64
+            }
+        }
+    }
+    if byte_count != 0u64 || accumulator != 0u64 ||
+        (bits != 0u64 && bits != 2u64 && bits != 4u64)
+    {
+        return []
+    }
+    words
+}
+
+priv fn vm_program_text_encoding_round_trips(program: VmProgram, seed: u64) -> bool {
+    let encoded_literal = vm_encode_program(program, seed)
+    if encoded_literal.len() < 2u64 { return false }
+    if encoded_literal.byte(0u64) != '"' ||
+        encoded_literal.byte(encoded_literal.len() - 1u64) != '"'
+    {
+        return false
+    }
+    let encoded = encoded_literal[1u64..encoded_literal.len() - 1u64]
+    let decoded = vm_decode_word_string(encoded)
+    let expected = vm_encode_words(program, seed)
+    if decoded.len() != expected.len() { return false }
+    for index in 0..expected.len() {
+        if decoded[index] != expected[index] { return false }
+    }
+    true
+}

@@ -6,7 +6,7 @@
 *.exp
 *.o
 *.obj
-testdata
+tests
 obfuscationfiles
 .DS_Store
 info

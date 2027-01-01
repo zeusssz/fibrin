@@ -1,0 +1,73 @@
+namespace fibrin.modules.vm
+
+pub fn vm_opcode_load_param() -> u64 { 0 }
+pub fn vm_opcode_load_const() -> u64 { 1 }
+pub fn vm_opcode_load_local() -> u64 { 2 }
+pub fn vm_opcode_store_local() -> u64 { 3 }
+pub fn vm_opcode_add() -> u64 { 4 }
+pub fn vm_opcode_sub() -> u64 { 5 }
+pub fn vm_opcode_mul() -> u64 { 6 }
+pub fn vm_opcode_eq() -> u64 { 7 }
+pub fn vm_opcode_ne() -> u64 { 8 }
+pub fn vm_opcode_lt() -> u64 { 9 }
+pub fn vm_opcode_le() -> u64 { 10 }
+pub fn vm_opcode_gt() -> u64 { 11 }
+pub fn vm_opcode_ge() -> u64 { 12 }
+pub fn vm_opcode_and() -> u64 { 13 }
+pub fn vm_opcode_or() -> u64 { 14 }
+pub fn vm_opcode_not() -> u64 { 15 }
+pub fn vm_opcode_jump_false() -> u64 { 16 }
+pub fn vm_opcode_jump() -> u64 { 17 }
+pub fn vm_opcode_return() -> u64 { 18 }
+pub fn vm_opcode_div() -> u64 { 19 }
+pub fn vm_opcode_rem() -> u64 { 20 }
+pub fn vm_opcode_bit_xor() -> u64 { 21 }
+pub fn vm_opcode_bit_and() -> u64 { 22 }
+pub fn vm_opcode_bit_or() -> u64 { 23 }
+pub fn vm_opcode_shift_left() -> u64 { 24 }
+pub fn vm_opcode_shift_right() -> u64 { 25 }
+pub fn vm_opcode_signed_add() -> u64 { 26 }
+pub fn vm_opcode_signed_sub() -> u64 { 27 }
+pub fn vm_opcode_signed_mul() -> u64 { 28 }
+pub fn vm_opcode_signed_div() -> u64 { 29 }
+pub fn vm_opcode_signed_rem() -> u64 { 30 }
+pub fn vm_opcode_signed_lt() -> u64 { 31 }
+pub fn vm_opcode_signed_le() -> u64 { 32 }
+pub fn vm_opcode_signed_gt() -> u64 { 33 }
+pub fn vm_opcode_signed_ge() -> u64 { 34 }
+pub fn vm_opcode_signed_neg() -> u64 { 35 }
+pub fn vm_opcode_signed_shift_right() -> u64 { 36 }
+pub fn vm_opcode_signed_shift_left() -> u64 { 37 }
+pub fn vm_opcode_update_add() -> u64 { 38 }
+pub fn vm_opcode_update_sub() -> u64 { 39 }
+pub fn vm_opcode_update_mul() -> u64 { 40 }
+pub fn vm_opcode_update_div() -> u64 { 41 }
+pub fn vm_opcode_update_rem() -> u64 { 42 }
+pub fn vm_opcode_update_signed_add() -> u64 { 43 }
+pub fn vm_opcode_update_signed_sub() -> u64 { 44 }
+pub fn vm_opcode_update_signed_mul() -> u64 { 45 }
+pub fn vm_opcode_update_signed_div() -> u64 { 46 }
+pub fn vm_opcode_update_signed_rem() -> u64 { 47 }
+// Validates a previously computed scalar register against a declared integer width.
+// a = register, b = width in bits, c = 1 for signed and 0 for unsigned.
+pub fn vm_opcode_check_width() -> u64 { 48 }
+pub fn vm_opcode_count() -> u64 { 49 }
+
+pub fn vm_update_opcode(operator: str, type_name: str) -> u64 {
+    if type_name == "u64" || type_name == "u32" || type_name == "u16" || type_name == "u8" {
+        if operator == "+" { return vm_opcode_update_add() }
+        if operator == "-" { return vm_opcode_update_sub() }
+        if operator == "*" { return vm_opcode_update_mul() }
+        if operator == "/" { return vm_opcode_update_div() }
+        if operator == "%" { return vm_opcode_update_rem() }
+    }
+    if type_name == "i64" || type_name == "i32" || type_name == "i16" || type_name == "i8" {
+        if operator == "+" { return vm_opcode_update_signed_add() }
+        if operator == "-" { return vm_opcode_update_signed_sub() }
+        if operator == "*" { return vm_opcode_update_signed_mul() }
+        if operator == "/" { return vm_opcode_update_signed_div() }
+        if operator == "%" { return vm_opcode_update_signed_rem() }
+    }
+    std.u64.MAX
+}
+
