@@ -60,11 +60,16 @@ pub struct Obfuscation {
     pub data_flow_operands: u64
     pub data_flow_dependencies: u64
     pub encoded_locals: u64
+    pub encoded_xor_expressions: u64
+    pub encoded_tables: u64
+    pub indirect_calls: u64
+    pub integrity_checks: u64
     pub virtualization_eligible: u64
     pub virtualized: u64
     pub virtualization_skipped: u64
     pub virtualization_report: str
     pub opaque_predicates: u64
+    pub anti_debug_checks: u64
     pub flattened_functions: u64
     pub expression_flattened_functions: u64
     pub statement_flattened_functions: u64
@@ -128,6 +133,7 @@ priv enum NameCategory {
     Parameter
     Closure
     Function
+    Type
     Generated
 }
 
@@ -153,6 +159,7 @@ pub struct TransformConfig {
     // Immutable bindings are read-decoded; mutable locals re-encode direct writes.
     // Mutable borrowed parameters and aliased/compound writes remain native.
     pub data_encoding: bool = false
+    pub private_call_indirection: bool = false
     pub virtualize: bool = false
     // Project builds preflight and protect VM candidates per file, then emit
     // one VM image after source files have been combined for semantic analysis.
@@ -164,6 +171,21 @@ pub struct TransformConfig {
     pub name_character_set: NameCharacterSet = .Alphanumeric
     pub minify: bool = false
     pub opaque_predicates: bool = false
+    pub anti_debug: bool = false
+}
+
+priv struct FunctionTransformPlan {
+    priv function: u64
+    priv vm_protected: bool
+    priv indirect_call_sites: bool
+    priv indirect_call_target: bool
+}
+
+priv struct PrivateCallDispatchGroup {
+    priv namespace_name: str
+    priv signature: str
+    priv targets: Vec<u64>
+    priv route_codes: Vec<u64>
 }
 
 priv fn angle_closes(source: str, token: Token) -> u64 {
@@ -789,8 +811,12 @@ priv fn naming_entropy(seed: u64, serial: u64, attempt: u64) -> u64 {
     (first * 48271u64) % modulus
 }
 
-priv fn compact_identifier(index: u64) -> str {
-    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+priv fn compact_identifier(index: u64, uppercase_first: bool) -> str {
+    let alphabet = if uppercase_first {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    } else {
+        "abcdefghijklmnopqrstuvwxyz"
+    }
     let remaining = index + 1u64
     let reversed: str = ""
     while remaining > 0 {
@@ -811,8 +837,13 @@ priv fn random_identifier(
     attempt: u64,
     mixed: bool,
     character_set: NameCharacterSet,
+    uppercase_first: bool,
 ) -> str {
-    let letters = "abcdefghijklmnopqrstuvwxyz"
+    let letters = if uppercase_first {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    } else {
+        "abcdefghijklmnopqrstuvwxyz"
+    }
     let tail = if character_set is .Letters {
         "abcdefghijklmnopqrstuvwxyz"
     } else {
@@ -846,13 +877,15 @@ priv fn candidate_name(
     }
     let serial = start
     let attempt: u64 = 0
+    // Blood requires uppercase-leading names for type constructor paths.
+    let uppercase_first = category is .Type
     loop {
         let candidate = if effective is .Compact {
-            compact_identifier(serial + seed % 26u64 + attempt)
+            compact_identifier(serial + seed % 26u64 + attempt, uppercase_first)
         } else if effective is .Opaque {
-            random_identifier(seed, serial, attempt, false, character_set)
+            random_identifier(seed, serial, attempt, false, character_set, uppercase_first)
         } else {
-            random_identifier(seed, serial, attempt, true, character_set)
+            random_identifier(seed, serial, attempt, true, character_set, uppercase_first)
         }
         if !contains_str(occupied, candidate) && !is_name_keyword(candidate) {
             break (candidate, serial + 1u64)
@@ -1044,7 +1077,7 @@ priv fn data_encoding_mask(seed: u64, symbol: AstSymbol, type_name: str) -> u64 
     let bits = data_encoding_integer_width(type_name)
     if bits == 0u64 { return 0u64 }
     let mixed = chacha_seed_mix(
-        seed ^ symbol.span.lo ^ (symbol.declaration * 0x9e3779b97f4a7c15u64),
+        seed ^ symbol.span.lo ^ chacha_seed_mix(symbol.declaration),
     )
     let width_mask = if bits == 64u64 {
         0xffffffffffffffffu64
@@ -1059,6 +1092,189 @@ priv fn data_encoding_mask(seed: u64, symbol: AstSymbol, type_name: str) -> u64 
     }
     let value = mixed & signed_mask
     if value == 0u64 { 1u64 } else { value }
+}
+
+priv fn data_encoding_table_element_type(ast: Ast, type_id: u64) -> str {
+    if type_id >= ast.nodes.len() { return "" }
+    let type_text = ast.nodes[type_id].name
+    if type_text.len() < 4u64 || type_text.byte(0) != '[' { return "" }
+    let depth: u64 = 0
+    let separator = std.u64.MAX
+    for at in 0..type_text.len() {
+        if type_text.byte(at) == '[' { depth += 1u64 }
+        else if type_text.byte(at) == ']' {
+            if depth == 0u64 { return "" }
+            depth -= 1u64
+        } else if type_text.byte(at) == ';' && depth == 1u64 {
+            separator = at
+            break
+        }
+    }
+    if separator == std.u64.MAX || depth == 0u64 { return "" }
+    let element_type = type_text[1u64..separator].trim()
+    if element_type == "u8" || element_type == "u16" ||
+        element_type == "u32" || element_type == "u64"
+    { element_type }
+    else { "" }
+}
+
+priv fn transform_encoded_tables(
+    source: str,
+    seed: u64,
+    mut names: NameAllocator,
+) -> (str, u64, str, u64) fails { FrontendError }
+{
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let original_nodes = ast.nodes.len()
+    let encoded_count: u64 = 0
+    let integrity_entries: u64 = 0
+    let runtime_helpers: str = ""
+    for symbol_index in 0..model.symbols.len() {
+        let symbol = model.symbols[symbol_index]
+        if !(symbol.kind is .Constant) || !(symbol.visibility is .Private) ||
+            symbol.declaration >= ast.nodes.len()
+        { continue }
+        let declaration = ast.nodes[symbol.declaration]
+        let type_id = std.u64.MAX
+        let initializer = std.u64.MAX
+        for child in declaration.children {
+            if ast.nodes[child].kind is .Type { type_id = child }
+            else { initializer = child }
+        }
+        if type_id == std.u64.MAX || initializer == std.u64.MAX ||
+            !(ast.nodes[initializer].kind is .List)
+        { continue }
+        let element_type = data_encoding_table_element_type(ast, type_id)
+        if element_type == "" { continue }
+
+        let indices: Vec<u64> = []
+        let safe = true
+        for token in ast.tokens {
+            if !(token.kind is .Word) || token_text(source, token) != symbol.name ||
+                (token.lo == symbol.span.lo && token.hi == symbol.span.hi)
+            { continue }
+            let resolved = false
+            for reference in model.references {
+                if reference.span.lo != token.lo || reference.span.hi != token.hi ||
+                    reference.symbol != symbol_index
+                { continue }
+                resolved = true
+                let parent = ast.nodes[reference.node].parent
+                if parent >= original_nodes || !(ast.nodes[parent].kind is .Index) ||
+                    ast.nodes[parent].children.len() < 2u64 ||
+                    ast.nodes[parent].children[0] != reference.node
+                {
+                    safe = false
+                    break
+                }
+                indices.push(parent)
+                break
+            }
+            if !resolved { safe = false; break }
+        }
+        if !safe || indices.len() == 0u64 { continue }
+
+        let values = ast.nodes[initializer].children.clone()
+        let valid_values = for value_id in values {
+            if !(ast.nodes[value_id].kind is .Number) {
+                break false
+            }
+            let token_at = ast_token_index(ast, ast.nodes[value_id].span)
+            if token_at is .None {
+                break false
+            }
+            let parsed = parse_integer_literal(source, ast.tokens[token_at.unwrap_or(0)])
+            if parsed is .None {
+                break false
+            }
+            let (_, suffix) = parsed.unwrap_or((0u64, ""))
+            if suffix != "" && suffix != element_type {
+                break false
+            }
+        } else { true }
+        if !valid_values { continue }
+
+        let mask = data_encoding_mask(
+            seed ^ 0x3c6ef372fe94f82bu64,
+            symbol,
+            element_type,
+        )
+        let salt = chacha_seed_mix(seed ^ symbol.span.lo ^ 0x510e527fade682d1u64)
+        let encoded_values: Vec<u64> = []
+        let table_tags: Vec<u64> = []
+        for value_index in 0..values.len() {
+            let value_id = values[value_index]
+            let token_at = ast_token_index(ast, ast.nodes[value_id].span).unwrap_or(0u64)
+            let (value, _) = parse_integer_literal(source, ast.tokens[token_at]).unwrap_or((0u64, ""))
+            let encoded = value ^ mask
+            table_tags.push(
+                fibrin.modules.integrity.table_integrity_tag(
+                    encoded, value_index, salt,
+                ),
+            )
+            encoded_values.push(ast_add_generated_leaf(
+                mut ast,
+                .Number,
+                "${hex_u64(encoded)}${element_type}",
+            ))
+        }
+        integrity_entries += table_tags.len()
+        let encoded_list = ast_add_generated(
+            mut ast,
+            .List,
+            "",
+            "",
+            move encoded_values,
+        )
+        ast_replace_node(mut ast, initializer, encoded_list)
+
+        let decoder_name = fresh_name(mut names, .Generated)
+        let tag_name = fresh_name(mut names, .Generated)
+        let index_name = fresh_name(mut names, .Generated)
+        let encoded_name = fresh_name(mut names, .Generated)
+        let state_name = fresh_name(mut names, .Generated)
+        let expected_name = fresh_name(mut names, .Generated)
+        let mask_literal = "${hex_u64(mask)}${element_type}"
+        let helper_source = fibrin.modules.integrity.protected_table_reader_source(
+            fibrin.modules.integrity.ProtectedTableReaderNames {
+                decoder: decoder_name.clone(),
+                tag: tag_name,
+                table: symbol.name,
+                element_type: element_type,
+                index: index_name,
+                encoded: encoded_name,
+                state: state_name,
+                expected: expected_name,
+            },
+            salt,
+            mask_literal,
+            table_tags.view_of(),
+        )
+        let r#namespace = ast_namespace_at(ast, symbol.span.lo)
+        if r#namespace != "" {
+            runtime_helpers.push("\nnamespace ${r#namespace}\n")
+        }
+        runtime_helpers.push(helper_source)
+
+        for index_id in indices {
+            let source_index = ast.nodes[index_id].children[1]
+            let index_expression = ast_clone_flatten_expr(mut ast, source_index)
+            let callee = ast_add_generated_leaf(mut ast, .Name, decoder_name)
+            let decoded_read = ast_add_generated(
+                mut ast,
+                .Call,
+                "",
+                "",
+                [callee, index_expression],
+            )
+            ast_replace_node(mut ast, index_id, decoded_read)
+        }
+        encoded_count += 1u64
+    }
+    let output = ast_generate_source(ast, false)?
+    let _ = parse_ast(output)?
+    (output, encoded_count, runtime_helpers, integrity_entries)
 }
 
 priv fn data_encoding_assignment_operator(operator: str) -> bool {
@@ -1086,7 +1302,8 @@ priv fn transform_encoded_locals(
     for symbol_index in 0..model.symbols.len() {
         let symbol = model.symbols[symbol_index]
         if !(symbol.kind is .Local) ||
-            ast_enclosing_function(ast, symbol.declaration) == std.u64.MAX
+            ast_enclosing_function(ast, symbol.declaration) == std.u64.MAX ||
+            ast.nodes[symbol.declaration].op == "loop-state"
         { continue }
         let inferred_type = semantic_inferred_declaration_type(ast, model, symbol.declaration)
         let type_name = vm_resolve_type_alias(ast, symbol.span.lo, inferred_type, 0u64)
@@ -1173,10 +1390,7 @@ priv fn transform_encoded_locals(
         if !(symbol.kind is .Parameter) { continue }
         let function = ast_enclosing_function(ast, symbol.declaration)
         if function == std.u64.MAX { continue }
-        let token_at = ast_token_index(ast, symbol.span)
-        if token_at is .Some(index) && index > 0u64 &&
-            is_word(source, ast.tokens[index - 1u64], "mut")
-        { continue }
+        if ast_parameter_is_mutable(ast, symbol.declaration) { continue }
         let inferred = semantic_inferred_declaration_type(ast, model, symbol.declaration)
         let type_name = vm_resolve_type_alias(ast, symbol.span.lo, inferred, 0u64)
         if data_encoding_integer_width(type_name) == 0u64 { continue }
@@ -1189,10 +1403,10 @@ priv fn transform_encoded_locals(
         let mask_literal = "${mask}${type_name}"
         let slot_name = fresh_name(mut names, .Generated)
         parameter_encoded[symbol_index] = true
-        parameter_masks[symbol_index] = mask_literal
+        parameter_masks[symbol_index] = mask_literal.clone()
         parameter_slots[symbol_index] = slot_name.clone()
         function_preludes[function].push(
-            "\n    let ${slot_name}: ${type_name} = ${symbol.name} ^ ${mask_literal}"
+            "\n    let ${slot_name}: ${type_name} = ${symbol.name} ^ ${mask_literal}\n"
         )
         encoded_count += 1u64
     }
@@ -1275,7 +1489,7 @@ priv fn transform_encoded_locals(
             { break token.hi }
         } else { std.u64.MAX }
         if opening == std.u64.MAX { continue }
-        edits.push(Edit { lo: opening, hi: opening, text: function_preludes[function] })
+        edits.push(Edit { lo: opening, hi: opening, text: function_preludes[function].clone() })
     }
 
     if encoded_count == 0u64 { return (source.clone(), 0u64) }
@@ -1284,20 +1498,19 @@ priv fn transform_encoded_locals(
     (output, encoded_count)
 }
 
-// Encodes mutable integer locals whose writes are plain assignments to
-// side-effect-free integer expressions. The variable itself stores the XOR
-// representation; every read decodes it and every assignment re-encodes it.
-// Compound assignments, mutable borrows, nested declarations, and calls in
-// write expressions are intentionally excluded until their alias/effect
-// semantics can be proven safe.
+// Mutable integer locals store XOR representations. Pure XOR trees are
+// rewritten over those stored values; other supported writes decode and
+// re-encode. Compound assignments, mutable borrows, and calls in writes are
+// excluded until their alias/effect semantics can be proven safe.
 priv fn transform_encoded_mutable_locals(
     source: str,
     seed: u64,
-) -> (str, u64) fails { FrontendError } {
+) -> (str, u64, u64) fails { FrontendError } {
     let ast = parse_ast(source)?
     let model = analyze_ast(ast)
     let encoded = Vec.filled<bool>(model.symbols.len(), false)
     let masks: Vec<str> = []
+    let mask_values = Vec.filled<u64>(model.symbols.len(), 0u64)
     let init_lo = Vec.filled<u64>(model.symbols.len(), std.u64.MAX)
     let init_hi = Vec.filled<u64>(model.symbols.len(), std.u64.MAX)
     for _ in model.symbols { masks.push("") }
@@ -1364,6 +1577,7 @@ priv fn transform_encoded_mutable_locals(
         let mask = data_encoding_mask(seed ^ 0xbb67ae8584caa73bu64, symbol, type_name)
         encoded[symbol_index] = true
         masks[symbol_index] = "${mask}${type_name}"
+        mask_values[symbol_index] = mask
         init_lo[symbol_index] = ast.nodes[initializer].span.lo
         init_hi[symbol_index] = ast.nodes[initializer].span.hi
     }
@@ -1371,6 +1585,7 @@ priv fn transform_encoded_mutable_locals(
     let edits: Vec<Edit> = []
     let handled = Vec.filled<bool>(model.references.len(), false)
     let encoded_count: u64 = 0u64
+    let encoded_xor_expressions: u64 = 0u64
 
     // Encode initial values, decoding any other selected variable referenced
     // within an initializer before the destination mask is applied.
@@ -1378,28 +1593,63 @@ priv fn transform_encoded_mutable_locals(
         if !encoded[symbol_index] { continue }
         let lo = init_lo[symbol_index]
         let hi = init_hi[symbol_index]
-        let nested: Vec<Edit> = []
-        for reference_index in 0..model.references.len() {
-            let reference = model.references[reference_index]
-            let nested_symbol = reference.symbol
-            if nested_symbol >= encoded.len() || !encoded[nested_symbol] ||
-                reference.span.lo < lo || reference.span.hi > hi
-            { continue }
-            let nested_name = model.symbols[nested_symbol].name
-            nested.push(Edit {
-                lo: reference.span.lo - lo,
-                hi: reference.span.hi - lo,
-                text: "(${nested_name} ^ ${masks[nested_symbol]})",
+        let symbol = model.symbols[symbol_index]
+        let inferred = semantic_inferred_declaration_type(ast, model, symbol.declaration)
+        let type_name = vm_resolve_type_alias(ast, symbol.span.lo, inferred, 0u64)
+        let initializer = for child in ast.nodes[symbol.declaration].children {
+            if !(ast.nodes[child].kind is .Type) { break child }
+        } else { std.u64.MAX }
+        let xor_encoded = dataflow_encode_xor_tree(
+            source,
+            ast,
+            model,
+            initializer,
+            mask_values[symbol_index],
+            type_name,
+            encoded.view_of(),
+            mask_values.view_of(),
+        )
+        if xor_encoded is .Some {
+            edits.push(Edit {
+                lo,
+                hi,
+                text: xor_encoded.unwrap_or(""),
             })
-            handled[reference_index] = true
+            if dataflow_node_has_xor(ast, initializer) {
+                encoded_xor_expressions += 1u64
+            }
+            for reference_index in 0..model.references.len() {
+                let reference = model.references[reference_index]
+                if reference.span.lo >= lo && reference.span.hi <= hi &&
+                    reference.symbol < encoded.len() && encoded[reference.symbol]
+                {
+                    handled[reference_index] = true
+                }
+            }
+        } else {
+            let nested: Vec<Edit> = []
+            for reference_index in 0..model.references.len() {
+                let reference = model.references[reference_index]
+                let nested_symbol = reference.symbol
+                if nested_symbol >= encoded.len() || !encoded[nested_symbol] ||
+                    reference.span.lo < lo || reference.span.hi > hi
+                { continue }
+                let nested_name = model.symbols[nested_symbol].name
+                nested.push(Edit {
+                    lo: reference.span.lo - lo,
+                    hi: reference.span.hi - lo,
+                    text: "(${nested_name} ^ ${masks[nested_symbol]})",
+                })
+                handled[reference_index] = true
+            }
+            let fragment = source[lo..hi].clone()
+            let rewritten = apply_edits(fragment, move nested)?
+            edits.push(Edit {
+                lo,
+                hi,
+                text: "(${rewritten} ^ ${masks[symbol_index]})",
+            })
         }
-        let fragment = source[lo..hi].clone()
-        let rewritten = apply_edits(fragment, move nested)?
-        edits.push(Edit {
-            lo,
-            hi,
-            text: "(${rewritten} ^ ${masks[symbol_index]})",
-        })
         encoded_count += 1u64
     }
 
@@ -1413,6 +1663,40 @@ priv fn transform_encoded_mutable_locals(
         if symbol_index >= encoded.len() || !encoded[symbol_index] { continue }
         let lo = ast.nodes[rhs].span.lo
         let hi = ast.nodes[rhs].span.hi
+        let symbol = model.symbols[symbol_index]
+        let inferred = semantic_inferred_declaration_type(ast, model, symbol.declaration)
+        let type_name = vm_resolve_type_alias(ast, symbol.span.lo, inferred, 0u64)
+        let xor_encoded = dataflow_encode_xor_tree(
+            source,
+            ast,
+            model,
+            rhs,
+            mask_values[symbol_index],
+            type_name,
+            encoded.view_of(),
+            mask_values.view_of(),
+        )
+        if xor_encoded is .Some {
+            edits.push(Edit {
+                lo,
+                hi,
+                text: xor_encoded.unwrap_or(""),
+            })
+            if dataflow_node_has_xor(ast, rhs) {
+                encoded_xor_expressions += 1u64
+            }
+            for nested_index in 0..model.references.len() {
+                let nested_reference = model.references[nested_index]
+                if nested_reference.span.lo >= lo && nested_reference.span.hi <= hi &&
+                    nested_reference.symbol < encoded.len() &&
+                    encoded[nested_reference.symbol]
+                {
+                    handled[nested_index] = true
+                }
+            }
+            handled[reference_index] = true
+            continue
+        }
         let nested: Vec<Edit> = []
         for nested_index in 0..model.references.len() {
             let nested_reference = model.references[nested_index]
@@ -1454,10 +1738,10 @@ priv fn transform_encoded_mutable_locals(
         })
     }
 
-    if encoded_count == 0u64 { return (source.clone(), 0u64) }
+    if encoded_count == 0u64 { return (source.clone(), 0u64, 0u64) }
     let output = apply_edits(source, move edits)?
     let _ = parse_ast(output)?
-    (output, encoded_count)
+    (output, encoded_count, encoded_xor_expressions)
 }
 
 priv fn ast_enclosing_private_constant(ast: Ast, node_id: u64) -> bool {
@@ -1743,12 +2027,24 @@ priv fn semantic_token_is_namespace_component(ast: Ast, token: Token) -> bool {
     false
 }
 
+priv fn semantic_token_is_member_component(ast: Ast, token: Token) -> bool {
+    for token_index in 1u64..ast.tokens.len() {
+        let current = ast.tokens[token_index]
+        if current.lo == token.lo && current.hi == token.hi {
+            return is_punct(ast.source, ast.tokens[token_index - 1u64], ".")
+        }
+    }
+    false
+}
+
 priv fn semantic_symbol_is_safe_to_rename(
     source: str,
     ast: Ast,
     model: SemanticModel,
     symbol: AstSymbol,
 ) -> bool {
+    let local_symbol = symbol.kind is .Local || symbol.kind is .Parameter ||
+        symbol.kind is .Pattern || symbol.kind is .Generic
     let function = ast_enclosing_function(ast, symbol.declaration)
     let lo: u64 = 0
     let hi = source.len()
@@ -1778,7 +2074,9 @@ priv fn semantic_symbol_is_safe_to_rename(
         if token.lo < lo || token.hi > hi || !(token.kind is .Word) ||
             token_text(source, token) != symbol.name
         { continue }
-        if semantic_token_is_namespace_component(ast, token) { continue }
+        if semantic_token_is_namespace_component(ast, token) ||
+            (local_symbol && semantic_token_is_member_component(ast, token))
+        { continue }
         if namespace_scoped_symbol && ast_namespace_at(ast, token.lo) != symbol_namespace {
             continue
         }
@@ -1831,6 +2129,18 @@ priv fn ast_namespace_at(ast: Ast, at: u64) -> str {
     current
 }
 
+priv fn ast_namespace_insert_at(ast: Ast, wanted: str) -> u64 {
+    let current: str = ""
+    for child in ast.nodes[ast.root].children {
+        let node = ast.nodes[child]
+        if node.kind is .Namespace {
+            if current == wanted { return node.span.lo }
+            current = node.name.clone()
+        }
+    }
+    ast.source.len()
+}
+
 priv fn ast_function_key(ast: Ast, function: u64) -> str {
     let r#namespace = ast_namespace_at(ast, ast.nodes[function].span.lo)
     if r#namespace == "" { return ast.nodes[function].name.clone() }
@@ -1861,11 +2171,17 @@ priv fn vm_protected_function_keys(
         let body = vm_function_body(ast, function)
         if body == std.u64.MAX { continue }
         let program = vm_prepare_program(ast, model, function, body)
-        if program.reason != "" { continue }
+        let runtime_seed = vm_namespace_encoding_seed(seed, "fibrin.program")
+        let layout_seed = vm_function_encoding_seed(
+            runtime_seed,
+            ast.nodes[function].span.lo,
+            ast.nodes[function].span.hi,
+        )
+        let layout_reason = vm_reorder_program_blocks(mut program, layout_seed)
+        if layout_reason != "" || program.reason != "" { continue }
         let verification_reason = vm_verify_program(program, vm_parameter_count(ast, function))
         if verification_reason != "" { continue }
-        let program_seed = vm_namespace_encoding_seed(seed, "fibrin.program")
-        if !vm_program_encoding_round_trips(program, program_seed) { continue }
+        if !vm_program_encoding_round_trips(program, runtime_seed) { continue }
         protected.push(ast_function_key(ast, function))
     }
     protected
@@ -1876,6 +2192,726 @@ priv fn ast_name_is_call_target(ast: Ast, node_id: u64) -> bool {
     if parent >= ast.nodes.len() { return false }
     let call = ast.nodes[parent]
     call.kind is .Call && call.children.len() > 0 && call.children[0] == node_id
+}
+
+priv fn transform_function_contains_word(ast: Ast, function: u64, wanted: str) -> bool {
+    if function >= ast.nodes.len() { return false }
+    let span = ast.nodes[function].span
+    for token in ast.tokens {
+        if token.lo >= span.lo && token.hi <= span.hi &&
+            is_word(ast.source, token, wanted)
+        { return true }
+    }
+    false
+}
+
+priv fn transform_private_dispatch_signature(ast: Ast, function: u64) -> str {
+    if function >= ast.nodes.len() || !(ast.nodes[function].kind is .Function) {
+        return ""
+    }
+    let signature = "fn("
+    let has_parameter: bool = false
+    let return_type: str = ""
+    for child in ast.nodes[function].children {
+        let node = ast.nodes[child]
+        if node.kind is .Parameter {
+            let parameter_type = for type_id in node.children {
+                if ast.nodes[type_id].kind is .Type {
+                    break ast.nodes[type_id].name
+                }
+            } else { "" }
+            if parameter_type == "" || parameter_type.contains("->") ||
+                parameter_type.contains("[") || parameter_type.starts_with("view ")
+            { return "" }
+            if node.children.len() != 1u64 { return "" }
+            if parameter_type != "bool" && parameter_type != "u8" &&
+                parameter_type != "u16" && parameter_type != "u32" &&
+                parameter_type != "u64" && parameter_type != "i8" &&
+                parameter_type != "i16" && parameter_type != "i32" &&
+                parameter_type != "i64"
+            { return "" }
+            if has_parameter { signature.push(", ") }
+            signature.push(parameter_type)
+            has_parameter = true
+        } else if node.kind is .Type {
+            if return_type != "" || node.name.contains("->") ||
+                node.name.contains("[") || node.name.starts_with("view ")
+            { return "" }
+            if node.name != "bool" && node.name != "u8" &&
+                node.name != "u16" && node.name != "u32" &&
+                node.name != "u64" && node.name != "i8" &&
+                node.name != "i16" && node.name != "i32" &&
+                node.name != "i64" && node.name != "str" &&
+                node.name != "()"
+            { return "" }
+            return_type = node.name.clone()
+        }
+    }
+    if return_type == "" { return "" }
+    signature.push(") -> ")
+    signature.push(return_type)
+    signature
+}
+
+priv fn transform_has_u64_first_parameter(ast: Ast, function: u64) -> bool {
+    if function >= ast.nodes.len() { return false }
+    for child in ast.nodes[function].children {
+        if !(ast.nodes[child].kind is .Parameter) { continue }
+        for type_id in ast.nodes[child].children {
+            if ast.nodes[type_id].kind is .Type {
+                return ast.nodes[type_id].name == "u64"
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn transform_function_parameter_count(ast: Ast, function: u64) -> u64 {
+    if function >= ast.nodes.len() { return std.u64.MAX }
+    let count: u64 = 0u64
+    for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Parameter { count += 1u64 }
+    }
+    count
+}
+
+priv fn transform_function_is_indirect_target(ast: Ast, function: u64) -> bool {
+    if function >= ast.nodes.len() { return false }
+    let node = ast.nodes[function]
+    if !(node.kind is .Function) || !(node.visibility is .Private) ||
+        node.parent != ast.root || node.name.contains(".") ||
+        transform_function_contains_word(ast, function, "comptime")
+    { return false }
+    let body_start = std.u64.MAX
+    for child in node.children {
+        let kind = ast.nodes[child].kind
+        if kind is .Attribute || kind is .GenericParameter { return false }
+        if kind is .Parameter && ast.nodes[child].parameter_mode != "" { return false }
+        if kind is .Block && body_start == std.u64.MAX {
+            body_start = ast.nodes[child].span.lo
+        }
+    }
+    if body_start == std.u64.MAX { return false }
+    if transform_private_dispatch_signature(ast, function) == "" { return false }
+    for token in ast.tokens {
+        if token.lo < node.span.lo || token.hi >= body_start { continue }
+        if is_word(ast.source, token, "needs") || is_word(ast.source, token, "fails") ||
+            is_word(ast.source, token, "ensures") || is_word(ast.source, token, "requires") ||
+            is_word(ast.source, token, "where")
+        { return false }
+    }
+    let key = ast_function_key(ast, function)
+    for other in 0..ast.nodes.len() {
+        if other == function || !(ast.nodes[other].kind is .Function) { continue }
+        if ast_function_key(ast, other) == key { return false }
+    }
+    true
+}
+
+priv fn transform_function_plan_index(
+    plans: [FunctionTransformPlan],
+    function: u64,
+) -> u64 {
+    for index in 0..plans.len() {
+        if plans[index].function == function { return index }
+    }
+    std.u64.MAX
+}
+
+priv fn plan_function_transformations(
+    ast: Ast,
+    seed: u64,
+    config: TransformConfig,
+) -> Vec<FunctionTransformPlan> {
+    let protected_vm = if config.virtualize || config.defer_virtualization {
+        vm_protected_function_keys(ast, seed)
+    } else { [] }
+    let plans: Vec<FunctionTransformPlan> = []
+    for function in 0..ast.nodes.len() {
+        if !(ast.nodes[function].kind is .Function) { continue }
+        let vm_protected = transform_is_protected_function(ast, function, protected_vm.view_of())
+        let eligible_as_target = config.private_call_indirection &&
+            transform_function_is_indirect_target(ast, function)
+        plans.push(FunctionTransformPlan {
+            function,
+            vm_protected,
+            indirect_call_sites: config.private_call_indirection && !vm_protected &&
+                !transform_function_contains_word(ast, function, "comptime"),
+            indirect_call_target: eligible_as_target,
+        })
+    }
+    plans
+}
+
+priv fn function_plan_vm_keys(ast: Ast, plans: [FunctionTransformPlan]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for plan in plans {
+        if plan.vm_protected { keys.push(ast_function_key(ast, plan.function)) }
+    }
+    keys
+}
+
+priv fn transform_generated_direct_call(
+    mut ast: Ast,
+    function: u64,
+    argument_names: [str],
+) -> u64 {
+    let callee = ast_add_generated_leaf(
+        mut ast,
+        .Name,
+        ast.nodes[function].name.clone(),
+    )
+    let children: Vec<u64> = [callee]
+    for argument_name in argument_names {
+        children.push(ast_add_generated_leaf(mut ast, .Name, argument_name))
+    }
+    ast_add_generated(mut ast, .Call, "", "", move children)
+}
+
+priv fn transform_opaque_dispatch_predicate(
+    mut ast: Ast,
+    parameter: u64,
+    seed: u64,
+    mut names: NameAllocator,
+) -> u64 {
+    let prime = 2147483647u64
+    let factor = 2u64 + seed % 17u64
+    let residue_name = fresh_name(mut names, .Local)
+    let base_name = fresh_name(mut names, .Local)
+    let exponent_name = fresh_name(mut names, .Local)
+    let power_name = fresh_name(mut names, .Local)
+    let expected_name = fresh_name(mut names, .Local)
+    let byte_zero = ast_add_generated_leaf(mut ast, .Number, "0u64")
+    let residue = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "%",
+        [
+            parameter,
+            ast_add_generated_leaf(mut ast, .Number, "${prime}u64"),
+        ],
+    )
+    let residue_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        residue_name.clone(),
+        "",
+        [ast_add_generated_leaf(mut ast, .Type, "u64"), residue],
+    )
+    let base_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        base_name.clone(),
+        "",
+        [
+            ast_add_generated_leaf(mut ast, .Type, "u64"),
+            ast_add_generated_leaf(mut ast, .Name, residue_name.clone()),
+        ],
+    )
+    let exponent_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        exponent_name.clone(),
+        "",
+        [
+            ast_add_generated_leaf(mut ast, .Type, "u64"),
+            ast_add_generated_leaf(
+                mut ast,
+                .Number,
+                "${(prime - 1u64) * factor}u64",
+            ),
+        ],
+    )
+    let power_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        power_name.clone(),
+        "",
+        [
+            ast_add_generated_leaf(mut ast, .Type, "u64"),
+            ast_add_generated_leaf(mut ast, .Number, "1u64"),
+        ],
+    )
+    let exponent_is_odd = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "==",
+        [
+            ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                "%",
+                [
+                    ast_add_generated_leaf(mut ast, .Name, exponent_name.clone()),
+                    ast_add_generated_leaf(mut ast, .Number, "2u64"),
+                ],
+            ),
+            ast_add_generated_leaf(mut ast, .Number, "1u64"),
+        ],
+    )
+    let multiply_power = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "%",
+        [
+            ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                "*",
+                [
+                    ast_add_generated_leaf(mut ast, .Name, power_name.clone()),
+                    ast_add_generated_leaf(mut ast, .Name, base_name.clone()),
+                ],
+            ),
+            ast_add_generated_leaf(mut ast, .Number, "${prime}u64"),
+        ],
+    )
+    let update_power = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "=",
+        [
+            ast_add_generated_leaf(mut ast, .Name, power_name.clone()),
+            multiply_power,
+        ],
+    )
+    let odd_body = ast_add_generated(mut ast, .Block, "", "", [update_power])
+    let odd_branch = ast_add_generated(
+        mut ast,
+        .If,
+        "",
+        "",
+        [exponent_is_odd, odd_body],
+    )
+    let square_base = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "%",
+        [
+            ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                "*",
+                [
+                    ast_add_generated_leaf(mut ast, .Name, base_name.clone()),
+                    ast_add_generated_leaf(mut ast, .Name, base_name.clone()),
+                ],
+            ),
+            ast_add_generated_leaf(mut ast, .Number, "${prime}u64"),
+        ],
+    )
+    let update_base = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "=",
+        [
+            ast_add_generated_leaf(mut ast, .Name, base_name.clone()),
+            square_base,
+        ],
+    )
+    let halve_exponent = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "/",
+        [
+            ast_add_generated_leaf(mut ast, .Name, exponent_name.clone()),
+            ast_add_generated_leaf(mut ast, .Number, "2u64"),
+        ],
+    )
+    let update_exponent = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "=",
+        [
+            ast_add_generated_leaf(mut ast, .Name, exponent_name.clone()),
+            halve_exponent,
+        ],
+    )
+    let loop_condition = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        ">",
+        [
+            ast_add_generated_leaf(mut ast, .Name, exponent_name.clone()),
+            ast_add_generated_leaf(mut ast, .Number, "0u64"),
+        ],
+    )
+    let loop_body = ast_add_generated(
+        mut ast,
+        .Block,
+        "",
+        "",
+        [odd_branch, update_base, update_exponent],
+    )
+    let modular_power_loop = ast_add_generated(
+        mut ast,
+        .While,
+        "",
+        "",
+        [loop_condition, loop_body],
+    )
+    let is_zero = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "==",
+        [
+            ast_add_generated_leaf(mut ast, .Name, residue_name.clone()),
+            byte_zero,
+        ],
+    )
+    let expected_value = ast_add_generated(
+        mut ast,
+        .If,
+        "",
+        "",
+        [
+            is_zero,
+            ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [ast_add_generated_leaf(mut ast, .Number, "0u64")],
+            ),
+            ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [ast_add_generated_leaf(mut ast, .Number, "1u64")],
+            ),
+        ],
+    )
+    let expected_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        expected_name.clone(),
+        "",
+        [ast_add_generated_leaf(mut ast, .Type, "u64"), expected_value],
+    )
+    let equality = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "==",
+        [
+            ast_add_generated_leaf(mut ast, .Name, power_name),
+            ast_add_generated_leaf(mut ast, .Name, expected_name),
+        ],
+    )
+    ast_add_generated(
+        mut ast,
+        .Block,
+        "",
+        "",
+        [residue_binding, base_binding, exponent_binding, power_binding,
+         modular_power_loop, expected_binding, equality],
+    )
+}
+
+priv fn transform_private_calls(
+    source: str,
+    plans: [FunctionTransformPlan],
+    mut names: NameAllocator,
+) -> (str, u64) fails { FrontendError } {
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let original_nodes = ast.nodes.len()
+    let groups: Vec<PrivateCallDispatchGroup> = []
+
+    for call_id in 0..original_nodes {
+        let call = ast.nodes[call_id]
+        if !(call.kind is .Call) || call.children.len() == 0u64 { continue }
+        let callee_id = call.children[0]
+        if !(ast.nodes[callee_id].kind is .Name) { continue }
+        let caller = ast_enclosing_function(ast, call_id)
+        let caller_plan = transform_function_plan_index(plans, caller)
+        if caller_plan == std.u64.MAX ||
+            !plans[caller_plan].indirect_call_sites
+        { continue }
+        let target_symbol = for reference in model.references {
+            if reference.node == callee_id { break reference.symbol }
+        } else { std.u64.MAX }
+        if target_symbol == std.u64.MAX || target_symbol >= model.symbols.len() ||
+            !(model.symbols[target_symbol].kind is .Function)
+        { continue }
+        let target_function = model.symbols[target_symbol].declaration
+        if target_function >= ast.nodes.len() { continue }
+        let target_plan = transform_function_plan_index(plans, target_function)
+        if target_plan == std.u64.MAX ||
+            !plans[target_plan].indirect_call_target ||
+            call.children.len() < 2u64 ||
+            call.children.len() - 1u64 !=
+                transform_function_parameter_count(ast, target_function) ||
+            !transform_has_u64_first_parameter(ast, target_function)
+        { continue }
+        let namespace_name = ast_namespace_at(ast, call.span.lo)
+        if namespace_name != ast_namespace_at(ast, ast.nodes[target_function].span.lo) {
+            continue
+        }
+        let signature = transform_private_dispatch_signature(ast, target_function)
+        let group_index = for index in 0..groups.len() {
+            if groups[index].namespace_name == namespace_name &&
+                groups[index].signature == signature
+            { break index }
+        } else { std.u64.MAX }
+        if group_index == std.u64.MAX {
+            groups.push(PrivateCallDispatchGroup {
+                namespace_name,
+                signature,
+                targets: [],
+                route_codes: [],
+            })
+        }
+        let active_group = if group_index == std.u64.MAX {
+            groups.len() - 1u64
+        } else { group_index }
+        let already_present: bool = false
+        for target_index in 0..groups[active_group].targets.len() {
+            if groups[active_group].targets[target_index] == target_function {
+                already_present = true
+                break
+            }
+        }
+        if !already_present {
+            let span = ast.nodes[target_function].span
+            let route_code = vm_function_encoding_seed(
+                names.seed,
+                span.lo,
+                span.hi,
+            ) % 2147483647u64
+            let collision: bool = true
+            while collision {
+                collision = false
+                for existing in groups[active_group].route_codes {
+                    if existing == route_code {
+                        collision = true
+                        route_code = (route_code + 1u64) % 2147483647u64
+                        break
+                    }
+                }
+            }
+            groups[active_group].targets.push(target_function)
+            groups[active_group].route_codes.push(route_code)
+        }
+    }
+
+    let transformed: u64 = 0
+    for call_id in 0..original_nodes {
+        let call = ast.nodes[call_id].clone()
+        if !(call.kind is .Call) || call.children.len() == 0u64 { continue }
+        let callee_id = call.children[0]
+        let callee = ast.nodes[callee_id]
+        if !(callee.kind is .Name) { continue }
+        let caller = ast_enclosing_function(ast, call_id)
+        let caller_plan = transform_function_plan_index(plans, caller)
+        if caller_plan == std.u64.MAX ||
+            !plans[caller_plan].indirect_call_sites
+        { continue }
+
+        let target_symbol = for reference in model.references {
+            if reference.node == callee_id { break reference.symbol }
+        } else { std.u64.MAX }
+        if target_symbol == std.u64.MAX || target_symbol >= model.symbols.len() ||
+            !(model.symbols[target_symbol].kind is .Function)
+        { continue }
+        let target_function = model.symbols[target_symbol].declaration
+        if target_function >= ast.nodes.len() { continue }
+        let target_plan = transform_function_plan_index(plans, target_function)
+        if target_plan == std.u64.MAX ||
+            !plans[target_plan].indirect_call_target ||
+            call.children.len() < 2u64 ||
+            call.children.len() - 1u64 !=
+                transform_function_parameter_count(ast, target_function) ||
+            !transform_has_u64_first_parameter(ast, target_function) ||
+            ast_namespace_at(ast, call.span.lo) !=
+                ast_namespace_at(ast, ast.nodes[target_function].span.lo)
+        { continue }
+
+        let original_children = ast.nodes[call_id].children.clone()
+        let pointer_type = transform_private_dispatch_signature(ast, target_function)
+        let namespace_name = ast_namespace_at(ast, call.span.lo)
+        let group_index = for index in 0..groups.len() {
+            if groups[index].namespace_name == namespace_name &&
+                groups[index].signature == pointer_type
+            { break index }
+        } else { std.u64.MAX }
+        if group_index == std.u64.MAX { continue }
+        let target_index = for index in 0..groups[group_index].targets.len() {
+            if groups[group_index].targets[index] == target_function { break index }
+        } else { std.u64.MAX }
+        if target_index == std.u64.MAX { continue }
+        if groups[group_index].targets.len() < 2u64 { continue }
+        let target_children = ast.nodes[target_function].children.clone()
+        let argument_names: Vec<str> = []
+        let argument_bindings: Vec<u64> = []
+        let argument_index: u64 = 0u64
+        for parameter_id in target_children {
+            let parameter = ast.nodes[parameter_id].clone()
+            if !(parameter.kind is .Parameter) { continue }
+            let parameter_type = for type_id in parameter.children {
+                if ast.nodes[type_id].kind is .Type {
+                    break ast.nodes[type_id].name.clone()
+                }
+            } else { "" }
+            if parameter_type == "" { break }
+            let argument_name = fresh_name(mut names, .Local)
+            let argument_value = ast_clone_flatten_expr(
+                mut ast,
+                original_children[argument_index + 1u64],
+            )
+            let argument_type = ast_add_generated_leaf(
+                mut ast,
+                .Type,
+                parameter_type,
+            )
+            argument_bindings.push(ast_add_generated(
+                mut ast,
+                .Let,
+                argument_name.clone(),
+                "",
+                [argument_type, argument_value],
+            ))
+            argument_names.push(argument_name)
+            argument_index += 1u64
+        }
+        let fallback_chain: u64 = std.u64.MAX
+        let last_target = groups[group_index].targets.len() - 1u64
+        for reverse_index in 0..last_target {
+            let branch_index = last_target - reverse_index - 1u64
+            let selector = ast_add_generated_leaf(
+                mut ast,
+                .Number,
+                "${groups[group_index].route_codes[target_index]}u64",
+            )
+            let branch_route = ast_add_generated_leaf(
+                mut ast,
+                .Number,
+                "${groups[group_index].route_codes[branch_index]}u64",
+            )
+            let condition = ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                "==",
+                [selector, branch_route],
+            )
+            let branch_call = transform_generated_direct_call(
+                mut ast,
+                groups[group_index].targets[branch_index],
+                argument_names.view_of(),
+            )
+            let else_call = if fallback_chain == std.u64.MAX {
+                transform_generated_direct_call(
+                    mut ast,
+                    groups[group_index].targets[last_target],
+                    argument_names.view_of(),
+                )
+            } else { fallback_chain }
+            let then_branch = ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [branch_call],
+            )
+            let else_branch = ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [else_call],
+            )
+            fallback_chain = ast_add_generated(
+                mut ast,
+                .If,
+                "",
+                "",
+                [condition, then_branch, else_branch],
+            )
+        }
+        let selector_value = ast_add_generated_leaf(
+            mut ast,
+            .Name,
+            argument_names[0].clone(),
+        )
+        let opaque_condition = transform_opaque_dispatch_predicate(
+            mut ast,
+            selector_value,
+            vm_function_encoding_seed(
+                names.seed,
+                call.span.lo,
+                call.span.hi,
+            ),
+            mut names,
+        )
+        let chosen_call = transform_generated_direct_call(
+            mut ast,
+            target_function,
+            argument_names.view_of(),
+        )
+        let chosen_branch = ast_add_generated(
+            mut ast,
+            .Block,
+            "",
+            "",
+            [chosen_call],
+        )
+        let fallback_branch = ast_add_generated(
+            mut ast,
+            .Block,
+            "",
+            "",
+            [fallback_chain],
+        )
+        let dispatch_if = ast_add_generated(
+            mut ast,
+            .If,
+            "",
+            "",
+            [opaque_condition, chosen_branch, fallback_branch],
+        )
+        argument_bindings.push(dispatch_if)
+        let replacement = ast_add_generated(
+            mut ast,
+            .Block,
+            "",
+            "",
+            move argument_bindings,
+        )
+        ast_replace_node(mut ast, call_id, replacement)
+        transformed += 1u64
+    }
+    if transformed == 0u64 { return (source.clone(), 0u64) }
+    for node_id in 0..ast.nodes.len() {
+        if ast.nodes[node_id].generated &&
+            ast.nodes[node_id].parent == std.u64.MAX &&
+            node_id != ast.root
+        {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: ast.nodes[node_id].span.lo,
+                message: "private dispatch produced an unattached AST node `${ast.nodes[node_id].name}`",
+            }
+        }
+    }
+    let output = ast_generate_source(ast, false)?
+    let _ = parse_ast(output)?
+    (output, transformed)
 }
 
 priv fn semantic_project_function_has_call_site(
@@ -2041,7 +3077,8 @@ pub fn rename_project_private_sources(
 
         let declaration_file = project_file_for_offset(sources, bases, symbol.span.lo)
         if declaration_file == std.u64.MAX { continue }
-        let new_name = fresh_name(mut names, .Function)
+        let category = if symbol.kind is .Type { NameCategory.Type } else { NameCategory.Function }
+        let new_name = fresh_name(mut names, category)
         edits[declaration_file].push(Edit {
             lo: symbol.span.lo - bases[declaration_file],
             hi: symbol.span.hi - bases[declaration_file],
@@ -2190,7 +3227,9 @@ priv fn rename_with_semantics(
             continue
         }
         let declaration_parent = ast.nodes[symbol.declaration].parent
-        let category = if private_function || private_global || private_member {
+        let category = if symbol.kind is .Type {
+            NameCategory.Type
+        } else if private_function || private_global || private_member {
             NameCategory.Function
         } else if symbol.kind is .Parameter && declaration_parent < ast.nodes.len() &&
             ast.nodes[declaration_parent].kind is .Closure
@@ -2202,7 +3241,12 @@ priv fn rename_with_semantics(
             NameCategory.Local
         }
         let name = fresh_name(mut names, category)
-        edits.push(Edit { lo: symbol.span.lo, hi: symbol.span.hi, text: name.clone() })
+        let replacement = if symbol.pattern_field != "" {
+            "${symbol.pattern_field}: ${name}"
+        } else {
+            name.clone()
+        }
+        edits.push(Edit { lo: symbol.span.lo, hi: symbol.span.hi, text: replacement })
         for reference in model.references {
             if reference.symbol == symbol.id {
                 edits.push(Edit {
@@ -2351,23 +3395,16 @@ priv fn transform_opaque_predicates(
         ]
         if parameter_name == "" || ast.nodes[parameter].name == "self" { continue }
         let local_seed = vm_function_encoding_seed(seed, ast.nodes[function].span.lo, ast.nodes[function].span.hi)
-        let variant = local_seed % 5u64
-        let multiplier = if variant == 0u64 { 48271u64 }
-            else if variant == 1u64 { 69621u64 }
-            else if variant == 2u64 { 65599u64 }
-            else if variant == 3u64 { 131071u64 }
-            else { 524287u64 }
-        let inverse = if variant == 0u64 { 1899818559u64 }
-            else if variant == 1u64 { 739517106u64 }
-            else if variant == 2u64 { 800637320u64 }
-            else if variant == 3u64 { 613585481u64 }
-            else { 1454205653u64 }
-        let offset = vm_seed_fold(local_seed, prime, 48271u64, 69621u64)
+        let exponent_factor = 2u64 + local_seed % 17u64
+        let exponent = (prime - 1u64) * exponent_factor
+        let offset = 1u64 + vm_seed_fold(local_seed, prime - 1u64, 48271u64, 69621u64)
         let residue_name = fresh_name(mut names, .Generated)
-        let mixed_name = fresh_name(mut names, .Generated)
-        let restored_name = fresh_name(mut names, .Generated)
+        let base_name = fresh_name(mut names, .Generated)
+        let exponent_name = fresh_name(mut names, .Generated)
+        let power_name = fresh_name(mut names, .Generated)
+        let expected_name = fresh_name(mut names, .Generated)
         let decoy_name = fresh_name(mut names, .Generated)
-        let prelude = "\n    let ${residue_name}: u64 = ${parameter_name} % ${prime}u64\n    let ${mixed_name}: u64 = ((${residue_name} * ${multiplier}u64 + ${offset}u64) % ${prime}u64)\n    let ${restored_name}: u64 = (((${mixed_name} + ${prime}u64 - ${offset}u64) % ${prime}u64) * ${inverse}u64) % ${prime}u64\n    if ${restored_name} != ${residue_name} {\n        let ${decoy_name}: u64 = ((${residue_name} * 97u64 + ${offset}u64) % ${prime}u64)\n        assert((${decoy_name} ^ ${offset}u64) != ${decoy_name})\n    }\n"
+        let prelude = "\n    let ${residue_name}: u64 = ${parameter_name} % ${prime}u64\n    let ${base_name}: u64 = ${residue_name}\n    let ${exponent_name}: u64 = ${exponent}u64\n    let ${power_name}: u64 = 1u64\n    while ${exponent_name} > 0u64 {\n        if ${exponent_name} % 2u64 == 1u64 {\n            ${power_name} = (${power_name} * ${base_name}) % ${prime}u64\n        }\n        ${base_name} = (${base_name} * ${base_name}) % ${prime}u64\n        ${exponent_name} = ${exponent_name} / 2u64\n    }\n    let ${expected_name}: u64 = if ${residue_name} == 0u64 { 0u64 } else { 1u64 }\n    if ${power_name} != ${expected_name} {\n        let ${decoy_name}: u64 = ((${residue_name} * 97u64 + ${offset}u64) % ${prime}u64)\n        assert((${decoy_name} ^ ${offset}u64) != ${decoy_name})\n    }\n"
         let insertion = ast.tokens[open_brace].hi
         edits.push(Edit { lo: insertion, hi: insertion, text: prelude })
         transformed += 1u64
@@ -2375,6 +3412,150 @@ priv fn transform_opaque_predicates(
     let output = apply_edits(source, edits)?
     let _ = parse_ast(output)?
     (output, transformed)
+}
+
+priv fn transform_proc_status_is_traced(status: str) -> bool {
+    let cursor: u64 = 0u64
+    while cursor + 10u64 <= status.len() {
+        if (cursor == 0u64 || status.byte(cursor - 1u64) == 10u8) &&
+            status[cursor..cursor + 10u64] == "TracerPid:"
+        {
+            let value_at: u64 = cursor + 10u64
+            while value_at < status.len() &&
+                (status.byte(value_at) == 32u8 || status.byte(value_at) == 9u8)
+            {
+                value_at += 1u64
+            }
+            while value_at < status.len() {
+                let byte = status.byte(value_at)
+                if byte < 48u8 || byte > 57u8 { break }
+                if byte != 48u8 { return true }
+                value_at += 1u64
+            }
+            return false
+        }
+        cursor += 1u64
+    }
+    false
+}
+
+priv fn transform_anti_debug(
+    source: str,
+    mut names: NameAllocator,
+) -> (str, u64) fails { FrontendError } {
+    let ast = parse_ast(source)?
+    let entry = for function in 0..ast.nodes.len() {
+        let node = ast.nodes[function]
+        if node.kind is .Function && node.parent == ast.root &&
+            node.name == "main" && !(node.visibility is .Private)
+        { break function }
+    } else { std.u64.MAX }
+    if entry == std.u64.MAX { return (source.clone(), 0u64) }
+
+    let function = ast.nodes[entry]
+    let body = for child in function.children {
+        if ast.nodes[child].kind is .Block { break child }
+    } else { std.u64.MAX }
+    if body == std.u64.MAX {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: function.span.lo,
+            message: "anti-debug check requires a main function body",
+        }
+    }
+    let body_open = for token_index in 0..ast.tokens.len() {
+        let token = ast.tokens[token_index]
+        if token.lo >= ast.nodes[body].span.lo &&
+            token.hi <= ast.nodes[body].span.hi &&
+            is_punct(source, token, "{")
+        { break token_index }
+    } else { std.u64.MAX }
+    if body_open == std.u64.MAX {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: ast.nodes[body].span.lo,
+            message: "anti-debug check could not locate the main body",
+        }
+    }
+
+    let helper_name = fresh_name(mut names, .Generated)
+    let edits: Vec<Edit> = []
+    let needs_clause: u64 = std.u64.MAX
+    for token_index in 0..body_open {
+        let token = ast.tokens[token_index]
+        if token.lo < function.span.lo || !is_word(source, token, "needs") {
+            continue
+        }
+        needs_clause = token_index
+        break
+    }
+    if needs_clause != std.u64.MAX {
+        let open = for token_index in needs_clause + 1u64..body_open {
+            if is_punct(source, ast.tokens[token_index], "{") {
+                break token_index
+            }
+        } else { std.u64.MAX }
+        if open == std.u64.MAX || ast.pairs[open] == std.u64.MAX {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: ast.tokens[needs_clause].lo,
+                message: "anti-debug check could not update the main effect contract",
+            }
+        }
+        let close = ast.pairs[open]
+        let contents = source[ast.tokens[open].hi..ast.tokens[close].lo]
+        if !contents.contains("std.sys.Fs") {
+            let addition = if contents.trim() == "" {
+                "std.sys.Fs"
+            } else {
+                ", std.sys.Fs"
+            }
+            edits.push(Edit {
+                lo: ast.tokens[close].lo,
+                hi: ast.tokens[close].lo,
+                text: addition,
+            })
+        }
+    } else {
+        let insertion = ast.tokens[body_open].lo
+        for token_index in 0..body_open {
+            let token = ast.tokens[token_index]
+            if token.lo < function.span.lo { continue }
+            if is_word(source, token, "fails") ||
+                is_word(source, token, "where") ||
+                is_word(source, token, "ensures") ||
+                is_word(source, token, "requires")
+            {
+                insertion = token.lo
+                break
+            }
+        }
+        edits.push(Edit {
+            lo: insertion,
+            hi: insertion,
+            text: " needs { std.sys.Fs } ",
+        })
+    }
+    edits.push(Edit {
+        lo: ast.tokens[body_open].hi,
+        hi: ast.tokens[body_open].hi,
+        text: "\n    if ${helper_name}() { assert(false) }\n",
+    })
+    let staged = apply_edits(source, edits)?
+    let staged_ast = parse_ast(staged)?
+    let namespace_name = ast_namespace_at(ast, function.span.lo)
+    let insertion = ast_namespace_insert_at(staged_ast, namespace_name)
+    let status_name = fresh_name(mut names, .Local)
+    let cursor_name = fresh_name(mut names, .Local)
+    let value_at_name = fresh_name(mut names, .Local)
+    let byte_name = fresh_name(mut names, .Local)
+    let helper = "\npriv fn ${helper_name}() -> bool needs { std.sys.Fs } {\n    let ${status_name} = try { std.sys.Fs.read_text(\"/proc/self/status\")? } catch { _ => return false }\n    let ${cursor_name}: u64 = 0u64\n    while ${cursor_name} + 10u64 <= ${status_name}.len() {\n        if (${cursor_name} == 0u64 || ${status_name}.byte(${cursor_name} - 1u64) == 10u8) && ${status_name}[${cursor_name}..${cursor_name} + 10u64] == \"TracerPid:\" {\n            let ${value_at_name}: u64 = ${cursor_name} + 10u64\n            while ${value_at_name} < ${status_name}.len() && (${status_name}.byte(${value_at_name}) == 32u8 || ${status_name}.byte(${value_at_name}) == 9u8) {\n                ${value_at_name} += 1u64\n            }\n            while ${value_at_name} < ${status_name}.len() {\n                let ${byte_name} = ${status_name}.byte(${value_at_name})\n                if ${byte_name} < 48u8 || ${byte_name} > 57u8 { break }\n                if ${byte_name} != 48u8 { return true }\n                ${value_at_name} += 1u64\n            }\n            return false\n        }\n        ${cursor_name} += 1u64\n    }\n    false\n}\n"
+    let output = apply_edits(
+        staged,
+        [Edit { lo: insertion, hi: insertion, text: helper }],
+    )?
+    let _ = parse_ast(output)?
+    (output, 1u64)
 }
 
 priv fn transform_conditionals(
@@ -3065,195 +4246,213 @@ priv fn chacha_seed_mix(value: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn chacha_source_hash(source: str) -> u64 {
-    let hash: u64 = 14695981039346656037u64
-    for i in 0..source.len() {
-        hash = (hash ^ source.byte(i).to_u64()) * 1099511628211u64
-    }
-    hash
-}
-
-@overflow(wrap)
-priv fn chacha_string_key(seed: u64, source_hash: u64) -> Vec<u32> {
-    let key: Vec<u32> = []
-    let material = seed ^ source_hash ^ 0xa0761d6478bd642fu64
-    for i in 0..4u64 {
-        let value = chacha_seed_mix(
-            material ^ (0x1e3779b97f4a7c15u64 * (i + 1u64)),
+pub fn reproducible_string_key(seed: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    let material = seed ^ 0x535452494e475631u64 ^ 0xa0761d6478bd642fu64
+    for index in 0..4u64 {
+        let word = chacha_seed_mix(
+            material ^ (0x1e3779b97f4a7c15u64 * (index + 1u64)),
         )
-        key.push((value & 0xffffffffu64).to_u32())
-        key.push((value >> 32u64).to_u32())
+        key.push((word & 255u64).to_u8())
+        key.push(((word >> 8u64) & 255u64).to_u8())
+        key.push(((word >> 16u64) & 255u64).to_u8())
+        key.push(((word >> 24u64) & 255u64).to_u8())
+        key.push(((word >> 32u64) & 255u64).to_u8())
+        key.push(((word >> 40u64) & 255u64).to_u8())
+        key.push(((word >> 48u64) & 255u64).to_u8())
+        key.push(((word >> 56u64) & 255u64).to_u8())
     }
     key
 }
 
-priv fn chacha_string_nonce(key: [u32], source_position: u64, segment: u64) -> Vec<u32> {
-    // XOR with fixed key words hides the obvious source-offset/segment layout
-    // without sacrificing uniqueness over the supported 64-bit source-offset
-    // and 32-bit segment-index domain. Each XOR is a bijection.
-    let nonce: Vec<u32> = []
-    nonce.push(source_position.to_u32() ^ key[0])
-    nonce.push((source_position >> 32u64).to_u32() ^ key[3])
-    nonce.push(segment.to_u32() ^ key[7])
+priv fn string_aead_nonce(source_position: u64, segment: u64) -> Vec<u8> {
+    let nonce: Vec<u8> = []
+    for index in 0..8u64 {
+        nonce.push(((source_position >> (index * 8u64)) & 255u64).to_u8())
+    }
+    for index in 0..4u64 {
+        nonce.push(((segment >> (index * 8u64)) & 255u64).to_u8())
+    }
     nonce
 }
 
-priv fn chacha_encoded_call_text(
+priv fn string_aead_aad(nonce: [u8]) -> Vec<u8> {
+    let aad: Vec<u8> = []
+    let domain = "Fibrin authenticated string v1"
+    for index in 0..domain.len() { aad.push(domain.byte(index)) }
+    for byte in nonce { aad.push(byte) }
+    aad
+}
+
+priv fn aesgcm_seal_string(
     bytes: [u8],
-    key: [u32],
+    key: [u8],
+    source_position: u64,
+    segment: u64,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { FrontendError } {
+    if key.len() != 32u64 {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: source_position,
+            message: "string protection requires a 256-bit build key",
+        }
+    }
+    let nonce = string_aead_nonce(source_position, segment)
+    let aad = string_aead_aad(nonce.view_of())
+    let cipher = try {
+        std.crypto.AesGcmKey.new(key)?
+    } catch {
+        std.crypto.AeadError.InvalidKeyLength => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: source_position,
+                message: "Blood rejected the string-protection key length",
+            }
+        }
+        std.crypto.AeadError.BadTag => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: source_position,
+                message: "Blood rejected the string-protection key",
+            }
+        }
+        std.crypto.AeadError.InvalidNonceLength => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: source_position,
+                message: "Blood rejected the string-protection nonce",
+            }
+        }
+        std.crypto.AeadError.InputTooLong => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: source_position,
+                message: "Blood rejected string-protection input size",
+            }
+        }
+    }
+    let sealed_buffer = std.bytes.Bytes.new()
+    let sealed_ok = try {
+        cipher.seal(nonce.view_of(), aad.view_of(), bytes, mut sealed_buffer)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag => false
+        std.crypto.AeadError.InvalidKeyLength => false
+        std.crypto.AeadError.InvalidNonceLength => false
+        std.crypto.AeadError.InputTooLong => false
+    }
+    std.crypto.AesGcmKey.wipe(mut cipher)
+    if !sealed_ok {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: source_position,
+            message: "AES-GCM could not seal a protected string",
+        }
+    }
+    (std.bytes.Bytes.into_vec(sealed_buffer), nonce, aad)
+}
+
+priv fn aesgcm_encoded_call_text(
+    bytes: [u8],
+    key: [u8],
     source_position: u64,
     segment: u64,
     decoder_name: str,
-) -> str {
-    let nonce = chacha_string_nonce(key, source_position, segment)
-    let ciphertext = chacha20_xor(bytes, key, nonce.view_of())
+) -> str fails { FrontendError } {
+    let (sealed, nonce, aad) =
+        aesgcm_seal_string(bytes, key, source_position, segment)?
     let output = decoder_name.clone()
     output.push("([")
-    for i in 0..ciphertext.len() {
-        if i > 0u64 { output.push(", ") }
-        output.push("${ciphertext[i]}u8")
+    for index in 0..sealed.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${sealed[index]}u8")
     }
     output.push("], [")
-    for i in 0..nonce.len() {
-        if i > 0u64 { output.push(", ") }
-        output.push("${nonce[i]}u32")
+    for index in 0..nonce.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${nonce[index]}u8")
+    }
+    output.push("], [")
+    for index in 0..aad.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${aad[index]}u8")
     }
     output.push("])")
     output
 }
 
-priv fn ast_string_decoder(
+priv fn ast_aesgcm_string_decoder(
     mut ast: Ast,
     original_id: u64,
     bytes: [u8],
-    key: [u32],
+    key: [u8],
     source_position: u64,
     segment: u64,
     decoder_name: str,
-) -> u64 {
-    let nonce = chacha_string_nonce(key, source_position, segment)
-    let ciphertext = chacha20_xor(bytes, key, nonce.view_of())
-    let ciphertext_items: Vec<u64> = []
-    for byte in ciphertext {
-        ciphertext_items.push(ast_add_generated_leaf(mut ast, .Number, "${byte}u8"))
+) -> u64 fails { FrontendError } {
+    let (sealed, nonce, aad) =
+        aesgcm_seal_string(bytes, key, source_position, segment)?
+    let sealed_items: Vec<u64> = []
+    for byte in sealed {
+        sealed_items.push(ast_add_generated_leaf(mut ast, .Number, "${byte}u8"))
     }
-    let ciphertext_node = ast_add_generated(mut ast, .List, "", "", move ciphertext_items)
+    let sealed_node = ast_add_generated(mut ast, .List, "", "", move sealed_items)
     let nonce_items: Vec<u64> = []
-    for word in nonce {
-        nonce_items.push(ast_add_generated_leaf(mut ast, .Number, "${word}u32"))
+    for byte in nonce {
+        nonce_items.push(ast_add_generated_leaf(mut ast, .Number, "${byte}u8"))
     }
     let nonce_node = ast_add_generated(mut ast, .List, "", "", move nonce_items)
+    let aad_items: Vec<u64> = []
+    for byte in aad {
+        aad_items.push(ast_add_generated_leaf(mut ast, .Number, "${byte}u8"))
+    }
+    let aad_node = ast_add_generated(mut ast, .List, "", "", move aad_items)
     let callee = ast_add_generated_leaf(mut ast, .Name, decoder_name)
     let call = ast_add_generated(
         mut ast,
         .Call,
         "",
         "",
-        [callee, ciphertext_node, nonce_node],
+        [callee, sealed_node, nonce_node, aad_node],
     )
     ast_replace_node(mut ast, original_id, call)
     call
 }
 
-priv fn chacha_runtime_source(
+priv fn aesgcm_runtime_source(
     decoder_name: str,
-    quarter_name: str,
-    block_name: str,
-    mix_name: str,
-    seed: u64,
-    source_hash: u64,
-    aggressive: bool,
-    mix_value_name: str,
-    decoder_value_name: str,
+    raw_decoder_name: str,
+    key: [u8],
 ) -> str {
-    let output = "// Shared ChaCha20 string decoder; key expanded at runtime.\n"
-    output.push("priv fn ${mix_name}(index: u64) -> u64 {\n")
-    output.push("    let mask: u64 = 0xffffffffu64\n")
-    let seed_low = seed & 0xffffffffu64
-    let seed_high = seed >> 32u64
-    let hash_low = source_hash & 0xffffffffu64
-    let hash_high = source_hash >> 32u64
-    output.push("    let material_low: u64 = ${seed_low}u64 ^ ${hash_low}u64 ^ 0x78bd642fu64\n")
-    output.push("    let material_high: u64 = ${seed_high}u64 ^ ${hash_high}u64 ^ 0xa0761d64u64\n")
-    output.push("    let material: u64 = (material_high << 32u64) | material_low\n")
-    output.push("    let ${mix_value_name}: u64 = material ^ (0x1e3779b97f4a7c15u64 * (index + 1u64))\n")
-    output.push("    let low_part: u64 = ${mix_value_name} & mask\n    let high_part: u64 = (${mix_value_name} >> 32u64) & mask\n")
-    output.push("    let low_cross: u64 = (high_part * 0x9e3779b9u64) & mask\n    let high_cross: u64 = (low_part * 0x85ebca6bu64) & mask\n")
-    output.push("    let low_input: u64 = low_part ^ low_cross ^ 0x9e3779b9u64\n    let high_input: u64 = high_part ^ high_cross ^ 0x85ebca6bu64\n")
-    output.push("    let low1: u64 = low_input ^ (low_input >> 16u64)\n    let low2: u64 = (low1 * 0x85ebca6bu64) & mask\n")
-    output.push("    let low3: u64 = low2 ^ (low2 >> 13u64)\n    let low4: u64 = (low3 * 0xc2b2ae35u64) & mask\n")
-    output.push("    let low: u64 = low4 ^ (low4 >> 16u64)\n")
-    output.push("    let high1: u64 = high_input ^ (high_input >> 16u64)\n    let high2: u64 = (high1 * 0x85ebca6bu64) & mask\n")
-    output.push("    let high3: u64 = high2 ^ (high2 >> 13u64)\n    let high4: u64 = (high3 * 0xc2b2ae35u64) & mask\n")
-    output.push("    let high: u64 = high4 ^ (high4 >> 16u64)\n    return high << 32u64 | low\n}\n")
-    output.push("@overflow(wrap)\npriv fn ${quarter_name}(mut state: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {\n")
-    output.push("    state[a] = state[a] + state[b]\n    state[d] = state[d] ^ state[a]\n    state[d] = (state[d] << 16u32) | (state[d] >> 16u32)\n")
-    output.push("    state[c] = state[c] + state[d]\n    state[b] = state[b] ^ state[c]\n    state[b] = (state[b] << 12u32) | (state[b] >> 20u32)\n")
-    output.push("    state[a] = state[a] + state[b]\n    state[d] = state[d] ^ state[a]\n    state[d] = (state[d] << 8u32) | (state[d] >> 24u32)\n")
-    output.push("    state[c] = state[c] + state[d]\n    state[b] = state[b] ^ state[c]\n    state[b] = (state[b] << 7u32) | (state[b] >> 25u32)\n}\n")
-    output.push("@overflow(wrap)\npriv fn ${block_name}(key: [u32], nonce: [u32], counter: u32) -> Vec<u32> {\n")
-    output.push("    let initial: Vec<u32> = []\n    initial.push(0x61707865u32)\n    initial.push(0x3320646eu32)\n    initial.push(0x79622d32u32)\n    initial.push(0x6b206574u32)\n")
-    if aggressive {
-        for i in 0..8u64 { output.push("    initial.push(key[${i}u64])\n") }
-    } else {
-        output.push("    for i in 0..8u64 { initial.push(key[i]) }\n")
+    let output = ""
+    output.push("priv fn ${raw_decoder_name}(sealed: [u8], nonce: [u8], aad: [u8]) -> str fails { std.crypto.AeadError, std.Malformed } {\n")
+    output.push("    let key: Vec<u8> = [")
+    for index in 0..key.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${key[index]}u8")
     }
-    output.push("    initial.push(counter)\n    initial.push(nonce[0])\n    initial.push(nonce[1])\n    initial.push(nonce[2])\n")
-    output.push("    let working: Vec<u32> = initial.clone()\n")
-    if aggressive {
-        for _round in 0..10u64 {
-            output.push("    ${quarter_name}(mut working, 0u64, 4u64, 8u64, 12u64)\n")
-            output.push("    ${quarter_name}(mut working, 1u64, 5u64, 9u64, 13u64)\n")
-            output.push("    ${quarter_name}(mut working, 2u64, 6u64, 10u64, 14u64)\n")
-            output.push("    ${quarter_name}(mut working, 3u64, 7u64, 11u64, 15u64)\n")
-            output.push("    ${quarter_name}(mut working, 0u64, 5u64, 10u64, 15u64)\n")
-            output.push("    ${quarter_name}(mut working, 1u64, 6u64, 11u64, 12u64)\n")
-            output.push("    ${quarter_name}(mut working, 2u64, 7u64, 8u64, 13u64)\n")
-            output.push("    ${quarter_name}(mut working, 3u64, 4u64, 9u64, 14u64)\n")
-        }
-    } else {
-        output.push("    for _round in 0..10u64 {\n")
-        output.push("        ${quarter_name}(mut working, 0u64, 4u64, 8u64, 12u64)\n        ${quarter_name}(mut working, 1u64, 5u64, 9u64, 13u64)\n        ${quarter_name}(mut working, 2u64, 6u64, 10u64, 14u64)\n        ${quarter_name}(mut working, 3u64, 7u64, 11u64, 15u64)\n")
-        output.push("        ${quarter_name}(mut working, 0u64, 5u64, 10u64, 15u64)\n        ${quarter_name}(mut working, 1u64, 6u64, 11u64, 12u64)\n        ${quarter_name}(mut working, 2u64, 7u64, 8u64, 13u64)\n        ${quarter_name}(mut working, 3u64, 4u64, 9u64, 14u64)\n    }\n")
-    }
-    if aggressive {
-        for i in 0..16u64 { output.push("    working[${i}u64] = working[${i}u64] + initial[${i}u64]\n") }
-    } else {
-        output.push("    for i in 0..16u64 { working[i] = working[i] + initial[i] }\n")
-    }
-    output.push("    working\n}\n")
-    output.push("@overflow(wrap)\npriv fn ${decoder_name}(ciphertext: [u8], nonce: [u32; 3]) -> str {\n")
-    output.push("    let key: Vec<u32> = []\n")
-    if aggressive {
-        for i in 0..4u64 {
-            output.push("    let key_word_${i}: u64 = ${mix_name}(${i}u64)\n")
-            output.push("    key.push((key_word_${i} & 0xffffffffu64).to_u32())\n")
-            output.push("    key.push((key_word_${i} >> 32u64).to_u32())\n")
-        }
-    } else {
-        output.push("    for i in 0..4u64 {\n        let ${decoder_value_name} = ${mix_name}(i)\n        key.push((${decoder_value_name} & 0xffffffffu64).to_u32())\n        key.push((${decoder_value_name} >> 32u64).to_u32())\n    }\n")
-    }
-    output.push("    let plaintext: Vec<u8> = []\n    let counter: u32 = 1u32\n    let offset: u64 = 0u64\n")
-    output.push("    while offset < ciphertext.len() {\n        let block = ${block_name}(key.view_of(), nonce, counter)\n")
-    if aggressive {
-        for i in 0..64u64 {
-            let word_index = i / 4u64
-            let shift = (i % 4u64) * 8u64
-            output.push("        if offset + ${i}u64 < ciphertext.len() {\n")
-            output.push("            let byte_word_${i}: u32 = block[${word_index}u64]\n")
-            output.push("            let byte_mask_${i}: u8 = ((byte_word_${i} >> ${shift}u32) & 255u32).to_u8()\n")
-            output.push("            plaintext.push(ciphertext[offset + ${i}u64] ^ byte_mask_${i})\n")
-            output.push("        }\n")
-        }
-    } else {
-        output.push("        for i in 0..64u64 {\n            let position = offset + i\n            if position >= ciphertext.len() { break }\n            let word = block[i / 4u64]\n            let shift = ((i % 4u64) * 8u64).to_u32()\n            let mask = ((word >> shift) & 255u32).to_u8()\n            plaintext.push(ciphertext[position] ^ mask)\n        }\n")
-    }
-    output.push("        offset += 64u64\n        counter += 1u32\n    }\n")
-    output.push("    let text: str = \"\"\n    let at: u64 = 0u64\n    while at < plaintext.len() {\n        let first = plaintext[at].to_u32()\n        let scalar: u32 = first\n        let width: u64 = 1u64\n")
-    output.push("        if first >= 0xc0u32 && first < 0xe0u32 {\n            let second = plaintext[at + 1u64].to_u32()\n            scalar = ((first & 0x1fu32) << 6u32) | (second & 0x3fu32)\n            width = 2u64\n        } else if first >= 0xe0u32 && first < 0xf0u32 {\n")
-    output.push("            let second = plaintext[at + 1u64].to_u32()\n            let third = plaintext[at + 2u64].to_u32()\n            scalar = ((first & 0x0fu32) << 12u32) | ((second & 0x3fu32) << 6u32) | (third & 0x3fu32)\n            width = 3u64\n        } else if first >= 0xf0u32 {\n")
-    output.push("            let second = plaintext[at + 1u64].to_u32()\n            let third = plaintext[at + 2u64].to_u32()\n            let fourth = plaintext[at + 3u64].to_u32()\n            scalar = ((first & 0x07u32) << 18u32) | ((second & 0x3fu32) << 12u32) | ((third & 0x3fu32) << 6u32) | (fourth & 0x3fu32)\n            width = 4u64\n        }\n")
-    output.push("        std.text.push_scalar(mut text, scalar)\n        at += width\n    }\n    text\n}\n")
+    output.push("]\n")
+    output.push("    let cipher = std.crypto.AesGcmKey.new(key.view_of())?\n")
+    output.push("    let plaintext = std.bytes.Bytes.new()\n")
+    output.push("    let authenticated = try {\n")
+    output.push("        cipher.open(nonce, aad, sealed, mut plaintext)?\n        true\n")
+    output.push("    } catch {\n")
+    output.push("        std.crypto.AeadError.BadTag => false\n")
+    output.push("        std.crypto.AeadError.InvalidKeyLength => false\n")
+    output.push("        std.crypto.AeadError.InvalidNonceLength => false\n")
+    output.push("        std.crypto.AeadError.InputTooLong => false\n")
+    output.push("    }\n")
+    output.push("    std.crypto.AesGcmKey.wipe(mut cipher)\n")
+    output.push("    if !authenticated { fail std.crypto.AeadError.BadTag }\n")
+    output.push("    std.bytes.Bytes.to_str(plaintext)?\n}\n")
+    output.push("priv fn ${decoder_name}(sealed: [u8], nonce: [u8], aad: [u8]) -> str {\n")
+    output.push("    try { ${raw_decoder_name}(sealed, nonce, aad)? } catch {\n")
+    output.push("        std.crypto.AeadError.BadTag => { assert(false); \"\" }\n")
+    output.push("        std.crypto.AeadError.InvalidKeyLength => { assert(false); \"\" }\n")
+    output.push("        std.crypto.AeadError.InvalidNonceLength => { assert(false); \"\" }\n")
+    output.push("        std.crypto.AeadError.InputTooLong => { assert(false); \"\" }\n")
+    output.push("        std.Malformed { .. } => { assert(false); \"\" }\n")
+    output.push("    }\n}\n")
     output
 }
 
@@ -3371,15 +4570,16 @@ priv fn interpolation_marker(
 
 priv fn transform_interpolated_strings(
     source: str,
-    key: [u32],
+    key: [u8],
     decoder_name: str,
-) -> (str, u64, u64, Vec<str>) fails { FrontendError } {
+) -> (str, u64, u64, u64, Vec<str>) fails { FrontendError } {
     let ast = parse_ast(source)?
     let original_nodes = ast.nodes.len()
     let edits: Vec<Edit> = []
     let helper_namespaces: Vec<str> = []
     let transformed: u64 = 0
     let encoded_bytes: u64 = 0
+    let integrity_checks: u64 = 0
     for node_id in 0..original_nodes {
         let node = ast.nodes[node_id]
         if !(node.kind is .String) || ast_enclosing_function(ast, node.parent) == std.u64.MAX {
@@ -3427,6 +4627,7 @@ priv fn transform_interpolated_strings(
         let replacement = "\""
         let cursor = content_lo
         let encoded_any: bool = false
+        let checks_for_string: u64 = 0
         let segment: u64 = 0u64
         let function_namespace = ast_namespace_at(ast, node.span.lo)
         if marker_los.len() == 0u64 {
@@ -3434,13 +4635,14 @@ priv fn transform_interpolated_strings(
             if decoded_segment is .None { continue }
             let plain = decoded_segment.unwrap_or([])
             if plain.len() > 0u64 {
-                let call_text = chacha_encoded_call_text(
+                let call_text = aesgcm_encoded_call_text(
                     plain.view_of(), key, token.lo, segment, decoder_name,
-                )
+                )?
                 replacement.push("$${")
                 replacement.push(call_text)
                 replacement.push("}")
                 encoded_bytes += plain.len()
+                checks_for_string += 1u64
                 encoded_any = true
             }
         }
@@ -3451,13 +4653,14 @@ priv fn transform_interpolated_strings(
             if decoded_segment is .None { valid = false; break }
             let plain = decoded_segment.unwrap_or([])
             if plain.len() > 0u64 {
-                let call_text = chacha_encoded_call_text(
+                let call_text = aesgcm_encoded_call_text(
                     plain.view_of(), key, token.lo, segment, decoder_name,
-                )
+                )?
                 replacement.push("$${")
                 replacement.push(call_text)
                 replacement.push("}")
                 encoded_bytes += plain.len()
+                checks_for_string += 1u64
                 encoded_any = true
             }
             segment += 1u64
@@ -3470,13 +4673,14 @@ priv fn transform_interpolated_strings(
             if decoded_suffix is .None { continue }
             let plain = decoded_suffix.unwrap_or([])
             if plain.len() > 0u64 {
-                let call_text = chacha_encoded_call_text(
+                let call_text = aesgcm_encoded_call_text(
                     plain.view_of(), key, token.lo, segment, decoder_name,
-                )
+                )?
                 replacement.push("$${")
                 replacement.push(call_text)
                 replacement.push("}")
                 encoded_bytes += plain.len()
+                checks_for_string += 1u64
                 encoded_any = true
             }
         }
@@ -3484,38 +4688,46 @@ priv fn transform_interpolated_strings(
         if encoded_any {
             edits.push(Edit { lo: token.lo, hi: token.hi, text: replacement })
             transformed += 1u64
+            integrity_checks += checks_for_string
             if !contains_str(helper_namespaces.view_of(), function_namespace) {
                 helper_namespaces.push(function_namespace.clone())
             }
         }
     }
     if edits.len() == 0u64 {
-        return (source.clone(), 0u64, 0u64, helper_namespaces)
+        return (source.clone(), 0u64, 0u64, 0u64, helper_namespaces)
     }
-    (apply_edits(source, edits)?, transformed, encoded_bytes, helper_namespaces)
+    (
+        apply_edits(source, edits)?,
+        transformed,
+        encoded_bytes,
+        integrity_checks,
+        helper_namespaces,
+    )
 }
 
-priv fn transform_strings(
+priv fn transform_strings_with_key(
     source: str,
+    key: [u8],
     seed: u64,
     aggressive: bool,
     mut names: NameAllocator,
-) -> (str, u64, u64) fails { FrontendError } {
-    let source_hash = chacha_source_hash(source)
-    let key = chacha_string_key(seed, source_hash)
+) -> (str, u64, u64, u64) fails { FrontendError } {
     let decoder_name = fresh_name(mut names, .Generated)
-    let quarter_name = fresh_name(mut names, .Generated)
-    let block_name = fresh_name(mut names, .Generated)
-    let mix_name = fresh_name(mut names, .Generated)
-    let mix_value_name = fresh_name(mut names, .Generated)
-    let decoder_value_name = fresh_name(mut names, .Generated)
-    let (interpolated_source, interpolated_count, interpolated_bytes, helper_namespaces) =
-        transform_interpolated_strings(source, key.view_of(), decoder_name)?
+    let raw_decoder_name = fresh_name(mut names, .Generated)
+    let (
+        interpolated_source,
+        interpolated_count,
+        interpolated_bytes,
+        interpolated_integrity_checks,
+        helper_namespaces,
+    ) =     transform_interpolated_strings(source, key, decoder_name)?
     let ast = parse_ast(interpolated_source)?
     let tokens = ast.tokens.view_of()
     let original_nodes = ast.nodes.len()
     let transformed: u64 = interpolated_count
     let encoded_bytes: u64 = interpolated_bytes
+    let integrity_checks: u64 = interpolated_integrity_checks
     let namespaces = helper_namespaces
     for node_id in 0..original_nodes {
         let node = ast.nodes[node_id]
@@ -3536,26 +4748,27 @@ priv fn transform_strings(
         let plain = decoded.unwrap_or([])
         if plain.len() == 0 { continue }
         let function_namespace = ast_namespace_at(ast, node.span.lo)
-        let _replacement = ast_string_decoder(
+        let _replacement = ast_aesgcm_string_decoder(
             mut ast,
             node_id,
             plain.view_of(),
-            key.view_of(),
+            key,
             token.lo,
             0u64,
             decoder_name,
-        )
+        )?
         transformed += 1u64
         encoded_bytes += plain.len()
+        integrity_checks += 1u64
         if !contains_str(namespaces.view_of(), function_namespace) {
             namespaces.push(function_namespace.clone())
         }
     }
     let output = ast_generate_source(ast, false)?
-    let runtime_source = chacha_runtime_source(
-        decoder_name, quarter_name, block_name, mix_name, seed, source_hash, aggressive,
-        mix_value_name, decoder_value_name,
-    )
+    let runtime_source =
+        aesgcm_runtime_source(decoder_name, raw_decoder_name, key)
+    let (runtime_source, _, _, _, _) =
+        rename_with_semantics(runtime_source, [], mut names, false)?
     let prefix: str = ""
     for function_namespace in namespaces {
         if function_namespace == "" {
@@ -3567,7 +4780,19 @@ priv fn transform_strings(
     }
     if prefix != "" { output = "${prefix}\n${output}" }
     let _ = parse_ast(output)?
-    (output, transformed, encoded_bytes)
+    (output, transformed, encoded_bytes, integrity_checks)
+}
+
+priv fn transform_strings(
+    source: str,
+    seed: u64,
+    aggressive: bool,
+    mut names: NameAllocator,
+) -> (str, u64, u64, u64) fails { FrontendError } {
+    let key = reproducible_string_key(seed)
+    transform_strings_with_key(
+        source, key.view_of(), seed, aggressive, mut names,
+    )?
 }
 
 priv fn allowed_integer_suffix(suffix: str) -> bool {
@@ -3918,75 +5143,10 @@ priv fn float_literal_replacement(source: str, token: Token, seed: u64) -> str {
     if variant == 0u64 {
         "(${n} / ${d})"
     } else if variant == 1u64 {
-        "(((${n} * 3.0${suffix}) - ${n}) / ((${d} * 2.0${suffix}) - ${d}))"
+        "(${n} / (${d} * 1.0${suffix}))"
     } else {
         "(((${n} + ${n}) - ${n}) / ${d})"
     }
-}
-
-priv fn refined_constraint_number_expression(value: u64, suffix: str, seed: u64) -> str {
-    let typed_suffix = suffix
-    if value == 0u64 {
-        return "(0${typed_suffix} * 3${typed_suffix})"
-    }
-    if value == 1u64 {
-        return "(2${typed_suffix} / 2${typed_suffix})"
-    }
-    // Split the bound into two positive operands. Their sum is exactly the
-    // original value, so the expression cannot overflow the alias base type.
-    let mixed = chacha_seed_mix(seed ^ value)
-    let left = (mixed % (value - 1u64)) + 1u64
-    let right = value - left
-    "(${left}${typed_suffix} + ${right}${typed_suffix})"
-}
-
-priv fn transform_refined_alias_constraints(
-    source: str,
-    seed: u64,
-) -> (str, u64) fails { FrontendError } {
-    let ast = parse_ast(source)?
-    let lexed = lex(source)?
-    let edits: Vec<Edit> = []
-    let transformed: u64 = 0u64
-
-    for declaration_id in 0..ast.nodes.len() {
-        let declaration = ast.nodes[declaration_id]
-        if !(declaration.kind is .TypeAlias) { continue }
-        let type_node_id = for child in declaration.children {
-            if ast.nodes[child].kind is .Type { break child }
-        } else { std.u64.MAX }
-        if type_node_id == std.u64.MAX { continue }
-        let type_span = ast.nodes[type_node_id].span
-        let in_constraint = false
-
-        for token_index in 0..lexed.tokens.len() {
-            let token = lexed.tokens[token_index]
-            if token.lo < type_span.lo || token.hi > type_span.hi { continue }
-            if token.kind is .Word && token_text(source, token) == "where" {
-                in_constraint = true
-                continue
-            }
-            if !in_constraint || !(token.kind is .Number) { continue }
-            if token_index > 0u64 && is_punct(source, lexed.tokens[token_index - 1u64], "-") {
-                continue
-            }
-            let parsed = parse_integer_literal(source, token)
-            if parsed is .None { continue }
-            let (value, suffix) = parsed.unwrap_or((0u64, ""))
-            let replacement = refined_constraint_number_expression(
-                value,
-                suffix,
-                seed ^ token.lo ^ declaration_id,
-            )
-            edits.push(Edit { lo: token.lo, hi: token.hi, text: replacement })
-            transformed += 1u64
-        }
-    }
-
-    if transformed == 0u64 { return (source.clone(), 0u64) }
-    let output = apply_edits(source, move edits)?
-    let _ = parse_ast(output)?
-    (output, transformed)
 }
 
 priv fn transform_float_literals(
@@ -4019,12 +5179,10 @@ priv fn transform_numbers(
     } else {
         (source.clone(), 0u64)
     }
-    let (constraint_source, constraint_count) = if build_expressions {
-        transform_refined_alias_constraints(float_source, seed ^ 0x510e527fade682d1u64)?
-    } else {
-        (float_source, 0u64)
-    }
-    let ast = parse_ast(constraint_source)?
+    // Refinement predicates are part of the type contract. Preserve their
+    // source exactly: Blood checks refined arguments against these bounds but
+    // does not generally prove equivalent arithmetic reconstructions at a call site.
+    let ast = parse_ast(float_source)?
     let tokens = ast.tokens.view_of()
     let original_nodes = ast.nodes.len()
     let transformed: u64 = 0
@@ -4043,11 +5201,11 @@ priv fn transform_numbers(
         let token_at = ast_token_index(ast, node.span)
         if token_at is .None { continue }
         let i = token_at.unwrap_or(0)
-        if i > 0 && is_punct(constraint_source, tokens[i - 1], ".") { continue }
-        let parsed = parse_integer_literal(constraint_source, tokens[i])
+        if i > 0 && is_punct(float_source, tokens[i - 1], ".") { continue }
+        let parsed = parse_integer_literal(float_source, tokens[i])
         if parsed is .None { continue }
         let (value, suffix) = parsed.unwrap_or((0u64, ""))
-        if i > 0 && is_punct(constraint_source, tokens[i - 1], "-") &&
+        if i > 0 && is_punct(float_source, tokens[i - 1], "-") &&
             (suffix == "i8" && value > 127u64 || suffix == "i16" && value > 32767u64 ||
                 suffix == "i32" && value > 2147483647u64 ||
                 suffix == "i64" && value > 9223372036854775807u64)
@@ -4064,7 +5222,7 @@ priv fn transform_numbers(
     }
     let output = ast_generate_source(ast, false)?
     let _ = parse_ast(output)?
-    (output, transformed + float_count + constraint_count, expressions + float_count + constraint_count)
+    (output, transformed + float_count, expressions + float_count)
 }
 
 priv fn dataflow_name_integer_type(
@@ -4182,6 +5340,70 @@ priv fn dataflow_node_is_integer_expr(
             dataflow_node_is_integer_expr(source, ast, model, node.children[1])
     }
     false
+}
+
+priv fn dataflow_node_is_xor_tree(
+    source: str,
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+) -> bool {
+    let unwrapped = dataflow_unwrap_expression(ast, node_id)
+    if unwrapped >= ast.nodes.len() { return false }
+    let node = ast.nodes[unwrapped]
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return false }
+        return parse_integer_literal(source, ast.tokens[token_at.unwrap_or(0)]) is .Some
+    }
+    if node.kind is .Name {
+        return dataflow_name_is_typed_integer(ast, model, unwrapped)
+    }
+    node.kind is .Binary && node.op == "^" && node.children.len() == 2u64 &&
+        dataflow_node_is_xor_tree(source, ast, model, node.children[0]) &&
+        dataflow_node_is_xor_tree(source, ast, model, node.children[1])
+}
+
+priv fn dataflow_node_has_xor(ast: Ast, node_id: u64) -> bool {
+    let unwrapped = dataflow_unwrap_expression(ast, node_id)
+    unwrapped < ast.nodes.len() && ast.nodes[unwrapped].kind is .Binary &&
+        ast.nodes[unwrapped].op == "^"
+}
+
+priv fn dataflow_encode_xor_tree(
+    source: str,
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+    destination_mask: u64,
+    destination_type: str,
+    encoded: [bool],
+    mask_values: [u64],
+) -> Option<str> {
+    if !dataflow_node_is_xor_tree(source, ast, model, node_id) {
+        return .None
+    }
+    let node = ast.nodes[node_id]
+    let correction = destination_mask
+    let rewritten: str = ""
+    let cursor = node.span.lo
+    for reference in model.references {
+        if reference.span.lo < node.span.lo || reference.span.hi > node.span.hi ||
+            reference.symbol >= encoded.len() || !encoded[reference.symbol]
+        { continue }
+        if reference.span.lo < cursor { return .None }
+        rewritten.push(source[cursor..reference.span.lo])
+        rewritten.push(model.symbols[reference.symbol].name)
+        cursor = reference.span.hi
+        correction ^= mask_values[reference.symbol]
+    }
+    rewritten.push(source[cursor..node.span.hi])
+    let output = if correction == 0u64 {
+        "(${rewritten})"
+    } else {
+        "(${rewritten} ^ ${hex_u64(correction)}${destination_type})"
+    }
+    return .Some(output)
 }
 
 priv fn dataflow_integer_expr_type(
@@ -4443,6 +5665,19 @@ pub fn obfuscate_with_config(
     preserve: [str],
     config: TransformConfig,
 ) -> Obfuscation fails { FrontendError } {
+    let string_key = reproducible_string_key(seed)
+    obfuscate_with_config_and_string_key(
+        source, seed, preserve, config, string_key.view_of(),
+    )?
+}
+
+pub fn obfuscate_with_config_and_string_key(
+    source: str,
+    seed: u64,
+    preserve: [str],
+    config: TransformConfig,
+    string_key: [u8],
+) -> Obfuscation fails { FrontendError } {
     let name_ast = parse_ast(source)?
     let names = name_allocator(
         name_ast,
@@ -4483,24 +5718,52 @@ pub fn obfuscate_with_config(
             if node.kind is .Function { functions += 1 }
         }
     }
-    let (encoded_source, immutable_encoded_locals) = if config.data_encoding {
-        transform_encoded_locals(renamed_source, seed, mut names)?
+    let (
+        table_encoded_source,
+        encoded_tables,
+        table_runtime_helpers,
+        table_integrity_entries,
+    ) = if config.data_encoding {
+        transform_encoded_tables(renamed_source, seed, mut names)?
     } else {
-        (renamed_source, 0u64)
+        (renamed_source, 0u64, "", 0u64)
     }
-    let (mutable_encoded_source, mutable_encoded_locals) = if config.data_encoding {
+    let table_source = if table_runtime_helpers == "" {
+        table_encoded_source
+    } else {
+        let output = table_encoded_source
+        output.push("\n")
+        output.push(table_runtime_helpers)
+        output
+    }
+    let (encoded_source, immutable_encoded_locals) = if config.data_encoding {
+        transform_encoded_locals(table_source, seed, mut names)?
+    } else {
+        (table_source, 0u64)
+    }
+    let (
+        mutable_encoded_source,
+        mutable_encoded_locals,
+        encoded_xor_expressions,
+    ) = if config.data_encoding {
         transform_encoded_mutable_locals(
             encoded_source,
             seed ^ 0x3c6ef372fe94f82bu64,
         )?
     } else {
-        (encoded_source, 0u64)
+        (encoded_source, 0u64, 0u64)
     }
     let encoded_locals = immutable_encoded_locals + mutable_encoded_locals
-    let (string_source, strings, string_bytes) = if config.strings {
-        transform_strings(mutable_encoded_source, seed, config.aggressive, mut names)?
+    let (string_source, strings, string_bytes, integrity_checks) = if config.strings {
+        transform_strings_with_key(
+            mutable_encoded_source,
+            string_key,
+            seed,
+            config.aggressive,
+            mut names,
+        )?
     } else {
-        (mutable_encoded_source, 0u64, 0u64)
+        (mutable_encoded_source, 0u64, 0u64, 0u64)
     }
     let (comparison_source, comparison_expressions) = if config.comparisons {
         transform_comparisons(string_source)?
@@ -4523,10 +5786,19 @@ pub fn obfuscate_with_config(
         } else {
             (boolean_source, 0u64, 0u64)
         }
-    let protected_vm_functions = if config.virtualize || config.defer_virtualization {
-        let protected_ast = parse_ast(data_flow_source)?
-        vm_protected_function_keys(protected_ast, seed)
-    } else { [] }
+    let planning_ast = parse_ast(data_flow_source)?
+    let function_plans = plan_function_transformations(planning_ast, seed, config)
+    let protected_vm_functions =
+        function_plan_vm_keys(planning_ast, function_plans.view_of())
+    let (call_indirected_source, indirect_calls) = if config.private_call_indirection {
+        transform_private_calls(
+            data_flow_source,
+            function_plans.view_of(),
+            mut names,
+        )?
+    } else {
+        (data_flow_source, 0u64)
+    }
     let (
         flatten_source,
         flattened_functions,
@@ -4535,10 +5807,15 @@ pub fn obfuscate_with_config(
         cfg_skipped,
         cfg_skip_reasons,
     ) = if config.flatten {
-        transform_flattened(data_flow_source, seed, mut names, protected_vm_functions.view_of())?
+        transform_flattened(
+            call_indirected_source,
+            seed,
+            mut names,
+            protected_vm_functions.view_of(),
+        )?
     } else {
         let no_skip_reasons: Vec<str> = []
-        (data_flow_source, 0u64, 0u64, 0u64, 0u64, no_skip_reasons)
+        (call_indirected_source, 0u64, 0u64, 0u64, 0u64, no_skip_reasons)
     }
     let (loop_source, loops_restructured) = if config.control_flow {
         transform_while_loops(flatten_source, protected_vm_functions.view_of())?
@@ -4550,7 +5827,7 @@ pub fn obfuscate_with_config(
     } else {
         (loop_source, 0u64)
     }
-    let (pre_virtualization_output, opaque_predicates) = if config.opaque_predicates {
+    let (pre_virtualization_source, opaque_predicates) = if config.opaque_predicates {
         transform_opaque_predicates(
             pre_opaque_output,
             seed,
@@ -4570,17 +5847,22 @@ pub fn obfuscate_with_config(
         virtualization_report,
     ) = if config.virtualize && !config.defer_virtualization {
         transform_virtualization(
-            pre_virtualization_output,
+            pre_virtualization_source,
             seed,
             mut names,
         )?
     } else {
-        (pre_virtualization_output, 0u64, 0u64, 0u64, "")
+        (pre_virtualization_source, 0u64, 0u64, 0u64, "")
+    }
+    let (anti_debug_output, anti_debug_checks) = if config.anti_debug {
+        transform_anti_debug(output, mut names)?
+    } else {
+        (output, 0u64)
     }
     let final_output = if config.minify {
-        fibrin.modules.source.compact_source(output)?
+        fibrin.modules.source.compact_source(anti_debug_output)?
     } else {
-        output
+        anti_debug_output
     }
     let _ = parse_ast(final_output)?
     Obfuscation {
@@ -4600,11 +5882,16 @@ pub fn obfuscate_with_config(
         data_flow_operands,
         data_flow_dependencies,
         encoded_locals,
+        encoded_xor_expressions,
+        encoded_tables,
+        indirect_calls,
+        integrity_checks: integrity_checks + table_integrity_entries,
         virtualization_eligible,
         virtualized,
         virtualization_skipped,
         virtualization_report,
         opaque_predicates,
+        anti_debug_checks,
         flattened_functions,
         expression_flattened_functions,
         statement_flattened_functions,
@@ -4612,6 +5899,225 @@ pub fn obfuscate_with_config(
         cfg_skip_reasons,
         loops_restructured,
     }
+}
+
+test "private integer tables encode stored values and decode indexed reads" {
+    let source = "namespace table.protection\npriv const LOOKUP: [u64; 3] = [11u64, 19u64, 23u64]\npriv fn item(index: u64) -> u64 { LOOKUP[index] }"
+    let result = obfuscate_with_config(
+        source,
+        0x37a1d94bu64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            data_encoding: true,
+            virtualize: false,
+            flatten: false,
+        },
+    )?
+    assert result.encoded_tables == 1u64
+    assert result.integrity_checks == 3u64
+    assert !result.text.contains("[11u64, 19u64, 23u64]")
+    assert result.text.contains("LOOKUP[")
+    assert result.text.contains("^ 0x")
+    assert result.text.contains("assert(false)")
+    assert !result.text.contains("LOOKUP[index]")
+    let _ = parse_ast(result.text)?
+}
+
+test "hardened table helper stays native when no VM dispatch is available" {
+    let source = "namespace fibrin_table_e2e\npriv const LOOKUP: [u64; 3] = [11u64, 19u64, 23u64]\npriv fn item(index: u64) -> u64 { LOOKUP[index] }\npub fn main() -> u8 {\n    if item(0u64) == 11u64 && item(2u64) == 23u64 { 0u8 } else { 1u8 }\n}\n"
+    let result = obfuscate_with_config(
+        source,
+        7331u64,
+        [],
+        TransformConfig {
+            control_flow: true,
+            flatten: true,
+            aggressive: true,
+            data_flow: true,
+            data_encoding: true,
+            private_call_indirection: true,
+            virtualize: true,
+            minify: true,
+            opaque_predicates: true,
+            name_strategy: .Opaque,
+        },
+    )?
+    assert result.virtualized == 0u64
+    assert result.virtualization_report.contains("source retained unchanged")
+    assert !result.text.contains("fibrin_vm_7331.")
+    let _ = parse_ast(result.text)?
+}
+
+test "single-target private calls remain direct" {
+    let source = "namespace indirect.calls\npriv fn helper(value: u64) -> u64 { value + 2u64 }\npriv fn apply(value: u64) -> u64 { helper(value) }"
+    let result = obfuscate_with_config(
+        source,
+        0x5a27d193u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            virtualize: false,
+            flatten: false,
+            private_call_indirection: true,
+        },
+    )?
+    assert result.indirect_calls == 0u64
+    assert result.text.contains("helper(value)")
+    assert !result.text.contains(": fn(u64) -> u64")
+    let _ = parse_ast(result.text)?
+}
+
+test "same-signature private calls share a multi-target dispatch value" {
+    let source = "namespace indirect.graph\npriv fn add(value: u64) -> u64 { value + 2u64 }\npriv fn subtract(value: u64) -> u64 { value - 2u64 }\npub fn apply(value: u64) -> u64 { if value > 0u64 { add(value) } else { subtract(value) } }"
+    let result = obfuscate_with_config(
+        source,
+        0x5a27d193u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            virtualize: false,
+            flatten: false,
+            private_call_indirection: true,
+        },
+    )?
+    assert result.indirect_calls == 2u64
+    assert result.text.starts_with("namespace indirect.graph")
+    let ast = parse_ast(result.text)?
+    let caller = for node_id in 0..ast.nodes.len() {
+        if ast.nodes[node_id].kind is .Function &&
+            ast.nodes[node_id].name == "apply"
+        { break node_id }
+    } else { std.u64.MAX }
+    assert caller != std.u64.MAX
+    let add_calls: u64 = 0u64
+    let subtract_calls: u64 = 0u64
+    for node_id in 0..ast.nodes.len() {
+        if !(ast.nodes[node_id].kind is .Call) ||
+            ast_enclosing_function(ast, node_id) != caller
+        { continue }
+        let callee = ast.nodes[ast.nodes[node_id].children[0]]
+        if callee.name == "add" { add_calls += 1u64 }
+        else if callee.name == "subtract" { subtract_calls += 1u64 }
+    }
+    assert add_calls == 2u64 && subtract_calls == 2u64
+    assert result.text.contains("if ")
+}
+
+test "private call indirection targets native fallbacks without rewriting VM candidates" {
+    let source = "priv fn add(value: u64) -> u64 { value + 2u64 }\npriv fn fallback(mut value: u64) -> u64 { value = add(value)\n value }"
+    let result = obfuscate_with_config(
+        source,
+        0x2d8a41f7u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            virtualize: true,
+            flatten: false,
+            private_call_indirection: true,
+        },
+    )?
+    assert result.indirect_calls == 0u64
+    assert result.virtualized == 1u64
+    assert result.text.contains("add(value)")
+    let _ = parse_ast(result.text)?
+}
+
+test "private call indirection skips closure-typed signatures" {
+    let source = "priv fn apply_twice(value: u64, transform: u64 -> u64 from { transform }) -> u64 { transform(transform(value)) }\npriv fn closure_probe(value: u64) -> u64 { apply_twice(value, { x => (x * 2u64) + 1u64 }) }"
+    let result = obfuscate_with_config(
+        source,
+        0x5a27d193u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            virtualize: false,
+            flatten: false,
+            private_call_indirection: true,
+        },
+    )?
+    assert result.indirect_calls == 0u64
+    assert !result.text.contains("fn(u64,u64->u64")
+    let _ = parse_ast(result.text)?
+}
+
+test "private call indirection skips borrowed slice parameters" {
+    let source = "priv fn decode(_bytes: [u8]) -> str { \"ok\" }\npub fn run() -> str { decode([1u8]) }"
+    let result = obfuscate_with_config(
+        source,
+        0x5a27d193u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            virtualize: false,
+            flatten: false,
+            private_call_indirection: true,
+        },
+    )?
+    assert result.indirect_calls == 0u64
+    assert result.text.contains("decode([1u8])")
+    let _ = parse_ast(result.text)?
+}
+
+test "table encoding skips public data and private arrays passed as values" {
+    let source = "priv const LOOKUP: [u64; 2] = [11u64, 19u64]\npub const ABI: [u64; 2] = [3u64, 5u64]\npriv fn all() -> [u64; 2] { LOOKUP }"
+    let result = obfuscate_with_config(
+        source,
+        0x2d8a41f7u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            data_encoding: true,
+            virtualize: false,
+            flatten: false,
+        },
+    )?
+    assert result.encoded_tables == 0u64
+    assert result.text.contains("[11u64, 19u64]")
+    assert result.text.contains("[3u64, 5u64]")
+    let _ = parse_ast(result.text)?
 }
 
 test "encoded local storage rewrites immutable integer initialization and reads" {
@@ -4657,7 +6163,19 @@ test "encoded local storage gives immutable integer parameters encoded backing s
     assert result.text.contains("let ")
     assert result.text.contains("input ^ ")
     assert result.text.contains(" ^ ")
-    let _ = parse_ast(result.text)?
+    let output_ast = parse_ast(result.text)?
+    let function = for node_id in 0..output_ast.nodes.len() {
+        if output_ast.nodes[node_id].kind is .Function &&
+            output_ast.nodes[node_id].name == "calculate"
+        { break node_id }
+    } else { std.u64.MAX }
+    assert function != std.u64.MAX
+    let body = for child in output_ast.nodes[function].children {
+        if output_ast.nodes[child].kind is .Block { break child }
+    } else { std.u64.MAX }
+    assert body != std.u64.MAX
+    assert output_ast.nodes[body].children.len() == 2u64
+    assert output_ast.nodes[output_ast.nodes[body].children[0]].kind is .Let
 }
 
 test "decimal float literals are rewritten as equivalent rational expressions" {
@@ -4686,6 +6204,14 @@ test "decimal float literals are rewritten as equivalent rational expressions" {
     assert !result.text.contains("0.25")
     assert result.text.contains("15.0") || result.text.contains("150.0")
     let _ = parse_ast(result.text)?
+}
+
+test "float literal diversification preserves value in every seeded variant" {
+    let source = "2.5"
+    let lexed = lex(source)?
+    let replacement = float_literal_replacement(source, lexed.tokens[0], 1u64)
+    assert replacement == "(25.0 / (10.0 * 1.0))"
+    let _ = parse_ast("priv fn sample(value: f64) -> f64 { value * ${replacement} }")?
 }
 
 test "f32 decimal literals use exactly representable integer operands" {
@@ -4730,7 +6256,9 @@ test "encoded local storage avoids overlapping edits for nested block initialize
             data_encoding: true,
         },
     )?
-    assert result.encoded_locals == 1u64
+    // One immutable parameter slot plus the outer local are encoded; the
+    // nested inner initializer is left native to keep edits non-overlapping.
+    assert result.encoded_locals == 2u64
     let _ = parse_ast(result.text)?
 }
 
@@ -4751,16 +6279,62 @@ priv fn change(mut value: u64) -> u64 { let current: u64 = value + 2u64; value =
             data_encoding: true,
         },
     )?
-    // `current` is safe to encode; the mutable parameter remains untouched.
+    // `current` is safe to encode. Its read is decoded on the RHS, while the
+    // mutable parameter remains the unwrapped assignment target.
     assert result.encoded_locals == 1u64
-    assert result.text.contains("value = current")
+    assert result.text.contains("value = (")
+    assert !result.text.contains("(value ^ ")
+    let _ = parse_ast(result.text)?
+}
+
+test "encoded local storage skips locals passed by mutable borrow" {
+    let source = "namespace encoded.mutable_borrow\npriv fn change(mut value: u64) -> u64 { value = value + 1u64; value }\npriv fn caller() -> u64 { let state: u64 = 9u64; let changed = change(mut state); state + changed }"
+    let result = obfuscate_with_config(
+        source,
+        1917u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            booleans: false,
+            comparisons: false,
+            data_encoding: true,
+        },
+    )?
+    assert result.encoded_locals == 1u64
+    assert result.text.contains("change(mut state)")
+    assert !result.text.contains("(state ^ ")
+    let _ = parse_ast(result.text)?
+}
+
+test "encoded local storage leaves stateful loop bindings unencoded" {
+    let source = "namespace encoded.loop_state\npriv fn sum(limit: u64) -> u64 { loop (index: u64 = 0u64, total: u64 = 0u64) { if index >= limit { break total } continue(index + 1u64, total + index) } }"
+    let result = obfuscate_with_config(
+        source,
+        2718u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            booleans: false,
+            comparisons: false,
+            data_encoding: true,
+        },
+    )?
+    assert result.encoded_locals == 1u64
+    assert !result.text.contains("(index ^ ")
+    assert !result.text.contains("(total ^ ")
     let _ = parse_ast(result.text)?
 }
 
 test "mutable integer locals use encoded storage across direct assignments" {
     let source = "namespace encoded.mutable
 priv fn update(input: u64) -> u64 {
-    let mut state: u64 = input + 1u64
+    let state: u64 = input + 1u64
     state = state + 4u64
     state = state * 2u64
     state
@@ -4782,6 +6356,29 @@ priv fn update(input: u64) -> u64 {
     assert result.encoded_locals == 2u64
     assert result.text.contains("state ^ ")
     assert result.text.contains("state = (")
+    let _ = parse_ast(result.text)?
+}
+
+test "mutable XOR state updates use encoded storage without decoding operands" {
+    let source = "namespace encoded.xor_state\npriv fn update(input: u64, key: u64) -> u64 {\n    let state: u64 = input ^ key\n    let working: u64 = key ^ state\n    state = state ^ working\n    working = working ^ state\n    state ^ working\n}"
+    let result = obfuscate_with_config(
+        source,
+        0x6a09e667f3bcc909u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            data_encoding: true,
+        },
+    )?
+    assert result.encoded_xor_expressions == 4u64
+    assert result.text.contains("state ^ working ^")
+    assert result.text.contains("working ^ state ^")
     let _ = parse_ast(result.text)?
 }
 
@@ -4817,9 +6414,9 @@ test "hardened pipeline combines refined aliases, data encoding, source passes a
 priv fn narrow(value: Tiny) -> u8 {
     let base: u8 = value - 1u8
     if base > 3u8 { base + 1u8 } else { base + 2u8 }
-} 
+}
 priv fn native_fallback(mut value: u64) -> u64 {
-    let mut state: u64 = value + 1u64
+    let state: u64 = value + 1u64
     if value > 3u64 { state = state + 1u64 } else { state = state + 2u64 }
     value = state
     value
@@ -4844,11 +6441,11 @@ priv fn native_fallback(mut value: u64) -> u64 {
             minify: true,
         },
     )?
-    // The public refined type name remains part of the API, but its bounds
-    // are expression-protected. Its private scalar consumer is VM-eligible.
+    // The public refined type name and its compiler-visible bounds are part
+    // of the type contract. Its private scalar consumer is VM-eligible.
     assert result.text.contains("type Tiny = u8 where") || result.text.contains("type Tiny=u8 where")
-    assert !result.text.contains("self >= 1")
-    assert !result.text.contains("self <= 253")
+    assert result.text.contains("self >= 1") || result.text.contains("self>=1")
+    assert result.text.contains("self <= 253") || result.text.contains("self<=253")
     assert result.virtualized == 1u64
     assert result.virtualization_report.contains("seed-driven basic-block layout considered")
     // The mutable borrowed-parameter function remains native by design; it is
@@ -4860,7 +6457,7 @@ priv fn native_fallback(mut value: u64) -> u64 {
     let _ = parse_ast(result.text)?
 }
 
-test "public refined aliases keep their API name while hiding literal bounds" {
+test "refined aliases preserve compiler-visible bounds while obfuscating function literals" {
     let source = "type Tiny = u8 where self >= 1 && self <= 253\npriv fn accept(value: Tiny) -> u8 { value }"
     let result = obfuscate_with_config(
         source,
@@ -4881,9 +6478,9 @@ test "public refined aliases keep their API name while hiding literal bounds" {
         },
     )?
     assert result.text.contains("type Tiny = u8 where")
-    assert !result.text.contains("self >= 1")
-    assert !result.text.contains("self <= 253")
-    assert result.numbers == 2u64
+    assert result.text.contains("self >= 1")
+    assert result.text.contains("self <= 253")
+    assert result.numbers == 0u64
     let _ = parse_ast(result.text)?
 }
 
@@ -4995,7 +6592,16 @@ test "private types constants fields and enum variants rename by semantic identi
     assert !result.text.contains("Fast")
     assert !result.text.contains("Safe")
     assert result.renamed >= 10u64
-    let _ = parse_ast(result.text)?
+    let output_ast = parse_ast(result.text)?
+    let output_model = analyze_ast(output_ast)
+    let renamed_types: u64 = 0u64
+    for symbol in output_model.symbols {
+        if symbol.kind is .Type {
+            renamed_types += 1u64
+            assert "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(symbol.name[0u64..1u64])
+        }
+    }
+    assert renamed_types == 3u64
 }
 
 test "naming strategies are seeded, valid, collision-safe, and do not expose the seed" {
@@ -5100,10 +6706,47 @@ test "simple match-arm bindings rename with references through their scope ident
     assert !result.text.contains("item")
 }
 
+test "tuple and struct let, for, and enum payload bindings rename completely" {
+    let source = "@derive(Copy)\npriv enum Pair { Values(u64, u64) }\n@derive(Copy)\npub struct Point { x: u64, y: u64 }\npriv fn exercise() -> u64 {\n let (outer, extra) = (1u64, 2u64)\n let pairs = [(3u64, 4u64), (5u64, 6u64)]\n let total = 0u64\n for (left, right) in pairs { total = total + left + right }\n let payload = match Pair.Values(7u64, 8u64) { .Values(first, second) => first + second }\n let Point { x, y } = Point { x: 9u64, y: 10u64 }\n let point = Point { x: 11u64, y: 12u64 }\n let matched = match point { Point { x, y } => x + y }\n outer + extra + total + payload + x + y + matched\n}\npub fn main() -> u8 { if exercise() == 78u64 { 0u8 } else { 1u8 } }"
+    let result = obfuscate_with_config(
+        source,
+        303u64,
+        [],
+        TransformConfig {
+            strings: false,
+            numbers: false,
+            expressions: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            private_functions: false,
+        },
+    )?
+    assert result.renamed == 15u64
+    let preserved_bindings = [
+        "outer", "extra", "pairs", "total", "left", "right", "payload", "first",
+        "second",
+    ]
+    let output_lexed = lex(result.text)?
+    for token in output_lexed.tokens {
+        if token.kind is .Word {
+            assert !contains_str(preserved_bindings, token_text(result.text, token))
+        }
+    }
+    assert !result.text.contains("Point { x, y }")
+    let output_ast = parse_ast(result.text)?
+    let output_model = analyze_ast(output_ast)
+    for symbol in output_model.symbols {
+        if symbol.kind is .Pattern || symbol.kind is .Local || symbol.kind is .Parameter {
+            assert symbol.name != "x" && symbol.name != "y"
+        }
+    }
+}
+
 test "generated decoder names share collision checks with user bindings" {
     let source = "priv fn reveal(_obf_text: str) -> str { let _obf_key = _obf_text\n let _obf_scalar = \"private\"\n _obf_scalar }"
     let ast = parse_ast(source)?
-    let (generated, strings, _) = transform_strings(
+    let (generated, strings, _, _) = transform_strings(
         source,
         47u64,
         false,
@@ -5133,7 +6776,7 @@ test "generated decoder names share collision checks with user bindings" {
             }
         }
     }
-    assert helper_count == 4u64
+    assert helper_count == 2u64
 }
 
 test "seed is reproducible and preserved names remain unchanged" {
@@ -5339,7 +6982,7 @@ test "escaped interpolation text is encoded while simple closures are scope-reso
     assert b.renamed == 2
     assert a.text.contains("fn show(")
     assert !a.text.contains("hello")
-    assert a.text.contains("std.text.push_scalar")
+    assert a.text.contains(".open(")
     let _ = parse_ast(a.text)?
     assert !b.text.contains("item")
     assert !b.text.contains("value")
@@ -5355,7 +6998,7 @@ test "escaped-only interpolated literals are encoded as complete static segments
     assert !result.text.contains("private-prefix")
     assert !result.text.contains("private-suffix")
     assert !result.text.contains("marker")
-    assert result.text.contains("std.text.push_scalar")
+    assert result.text.contains(".open(")
     let _ = parse_ast(result.text)?
 }
 
@@ -5364,7 +7007,7 @@ test "escaped braced interpolation is encrypted as static text" {
     // source, which makes `${value}` a literal sequence rather than an expr.
     let source = "priv fn render() -> str { \"prefix-$$$${value}-suffix\" }"
     let ast = parse_ast(source)?
-    let (generated, strings, bytes) = transform_strings(
+    let (generated, strings, bytes, integrity_checks) = transform_strings(
         source,
         211u64,
         false,
@@ -5372,6 +7015,7 @@ test "escaped braced interpolation is encrypted as static text" {
     )?
     assert strings == 1u64
     assert bytes == 22u64
+    assert integrity_checks == 1u64
     assert !generated.contains("prefix-")
     assert !generated.contains("suffix")
     assert !generated.contains("value")
@@ -5383,7 +7027,7 @@ test "odd braced dollar runs preserve literal pairs and interpolate the final ma
     // followed by a live `${value}` interpolation.
     let source = "priv fn render(value: u64) -> str { \"prefix-$$$$$${value}-suffix\" }"
     let ast = parse_ast(source)?
-    let (generated, strings, bytes) = transform_strings(
+    let (generated, strings, bytes, integrity_checks) = transform_strings(
         source,
         212u64,
         false,
@@ -5391,6 +7035,7 @@ test "odd braced dollar runs preserve literal pairs and interpolate the final ma
     )?
     assert strings == 1u64
     assert bytes == 15u64
+    assert integrity_checks == 2u64
     assert !generated.contains("prefix-")
     assert !generated.contains("suffix")
     assert generated.contains("$${value}")
@@ -5545,10 +7190,11 @@ test "ChaCha20 block matches RFC 8439 and byte transform round-trips" {
 }
 
 test "ChaCha20 stream transform round-trips across block boundaries" {
-    let key = chacha_string_key(0x123456789abcdef0u64, 0xfedcba9876543210u64)
-    let nonce = chacha_string_nonce(
-        key.view_of(), 0x1020304050607080u64, 3u64,
-    )
+    let key: Vec<u32> = [
+        0x03020100u32, 0x07060504u32, 0x0b0a0908u32, 0x0f0e0d0cu32,
+        0x13121110u32, 0x17161514u32, 0x1b1a1918u32, 0x1f1e1d1cu32,
+    ]
+    let nonce: Vec<u32> = [0x09000000u32, 0x4a000000u32, 0u32]
     for length in [0u64, 1u64, 63u64, 64u64, 65u64, 127u64, 128u64, 129u64, 193u64] {
         let plain: Vec<u8> = []
         for i in 0..length { plain.push((i % 251u64).to_u8()) }
@@ -5559,19 +7205,14 @@ test "ChaCha20 stream transform round-trips across block boundaries" {
     }
 }
 
-test "ChaCha string nonces mask source positions with the build key" {
-    let first_key = chacha_string_key(0x123456789abcdef0u64, 0xfedcba9876543210u64)
-    let other_key = chacha_string_key(0x123456789abcdef1u64, 0xfedcba9876543210u64)
-    let first = chacha_string_nonce(first_key.view_of(), 0x1020304050607080u64, 3u64)
-    let other_segment = chacha_string_nonce(first_key.view_of(), 0x1020304050607080u64, 4u64)
-    let other_position = chacha_string_nonce(first_key.view_of(), 0x1020304050607081u64, 3u64)
-    let other_build = chacha_string_nonce(other_key.view_of(), 0x1020304050607080u64, 3u64)
-    assert first[0] != 0x50607080u32
-    assert first[1] != 0x10203040u32
-    assert first[2] != 3u32
-    assert first[2] != other_segment[2]
-    assert first[0] != other_position[0]
-    assert first[0] != other_build[0] || first[1] != other_build[1] || first[2] != other_build[2]
+test "AES-GCM string nonces are unique for each source segment" {
+    let first = string_aead_nonce(0x1020304050607080u64, 3u64)
+    let other_segment = string_aead_nonce(0x1020304050607080u64, 4u64)
+    let other_position = string_aead_nonce(0x1020304050607081u64, 3u64)
+    assert first.len() == 12u64
+    assert first != other_segment
+    assert first != other_position
+    assert string_aead_aad(first.view_of()) != string_aead_aad(other_segment.view_of())
 }
 
 test "ChaCha key expansion preserves both halves of its input" {
@@ -5582,10 +7223,32 @@ test "ChaCha key expansion preserves both halves of its input" {
     assert chacha_seed_mix(0x0000000000000001u64) != chacha_seed_mix(0x0000000000000002u64)
 }
 
-test "runtime strings use the shared ChaCha20 UTF-8 decoder" {
+test "AES-GCM string payloads reject modified ciphertext before plaintext release" {
+    let key = reproducible_string_key(0x123456789abcdef0u64)
+    let plaintext: Vec<u8> = [115u8, 101u8, 99u8, 114u8, 101u8, 116u8]
+    let (sealed, nonce, aad) =
+        aesgcm_seal_string(plaintext.view_of(), key.view_of(), 91u64, 2u64)?
+    let tampered = sealed
+    tampered[0] = tampered[0] ^ 1u8
+    let cipher = std.crypto.AesGcmKey.new(key.view_of())?
+    let output = std.bytes.Bytes.new()
+    let accepted = try {
+        cipher.open(nonce.view_of(), aad.view_of(), tampered.view_of(), mut output)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag => false
+        std.crypto.AeadError.InvalidKeyLength => false
+        std.crypto.AeadError.InvalidNonceLength => false
+        std.crypto.AeadError.InputTooLong => false
+    }
+    std.crypto.AesGcmKey.wipe(mut cipher)
+    assert !accepted
+}
+
+test "runtime strings use the authenticated AES-GCM decoder" {
     let source = "fn message() { \"secret λ\\n\\0\" }"
     let ast = parse_ast(source)?
-    let (generated, strings, string_bytes) = transform_strings(
+    let (generated, strings, string_bytes, integrity_checks) = transform_strings(
         source,
         23u64,
         false,
@@ -5593,74 +7256,35 @@ test "runtime strings use the shared ChaCha20 UTF-8 decoder" {
     )?
     assert strings == 1u64
     assert string_bytes == 11u64
+    assert integrity_checks == 1u64
+    assert generated.contains("assert(false)")
     assert !generated.contains("secret")
-    assert generated.contains("std.text.push_scalar")
-    assert generated.contains("ChaCha20 string decoder")
-    assert generated.contains("0x61707865u32")
-    assert generated.contains("@overflow(wrap)\npriv fn ")
-    assert generated.contains("let low_cross: u64 = (high_part * 0x9e3779b9u64) & mask")
-    assert generated.contains("let high_cross: u64 = (low_part * 0x85ebca6bu64) & mask")
-    assert !generated.contains("let folded: u64 = (value & mask) ^ (value >> 32u64)")
+    assert generated.contains(".open(")
+    assert generated.contains("std.crypto.AesGcmKey.wipe")
+    assert generated.contains("std.bytes.Bytes.to_str")
+    assert !generated.contains("chacha_source_hash")
+    assert !generated.contains("14695981039346656037u64")
     assert !generated.contains("into_str_lossy()")
-    assert !generated.contains("let key: [u32; 8]")
-    let _ = parse_ast(generated)?
-}
-
-test "hardened string key expansion is virtualized separately from UTF-8 decoding" {
-    let source = "priv fn text() -> str { \"virtualized secret\" }"
-    let seed = 0x123456789abcdef0u64
-    let original_ast = parse_ast(source)?
-    let (generated, strings, _) = transform_strings(
-        source,
-        seed,
-        false,
-        mut name_allocator(original_ast, seed, .Mixed, .Alphanumeric),
-    )?
-    assert strings == 1u64
+    assert !generated.contains("0x61707865u32")
     let runtime_ast = parse_ast(generated)?
     let runtime_model = analyze_ast(runtime_ast)
-    let key_function = for node_id in 0..runtime_ast.nodes.len() {
-        let candidate = runtime_ast.nodes[node_id]
-        if candidate.kind is .Function && candidate.name != "text" {
-            let body = vm_function_body(runtime_ast, node_id)
-            if body != std.u64.MAX && vm_return_type(runtime_ast, node_id, body) == "u64" {
-                break node_id
-            }
+    let descriptive_bindings = [
+        "sealed", "nonce", "aad", "key", "cipher", "plaintext", "authenticated",
+    ]
+    for symbol in runtime_model.symbols {
+        if symbol.kind is .Parameter || symbol.kind is .Local || symbol.kind is .Pattern {
+            assert !contains_str(descriptive_bindings, symbol.name)
         }
-    } else { std.u64.MAX }
-    assert key_function != std.u64.MAX
-    assert vm_eligibility_reason(runtime_ast, runtime_model, key_function) == ""
-    let key_body = vm_function_body(runtime_ast, key_function)
-    let key_program = vm_prepare_program(runtime_ast, runtime_model, key_function, key_body)
-    assert key_program.reason == ""
-    assert vm_verify_program(key_program, vm_parameter_count(runtime_ast, key_function)) == ""
-    let source_hash = chacha_source_hash(source)
-    let material = seed ^ source_hash ^ 0xa0761d6478bd642fu64
-    let function_seed = vm_function_encoding_seed(
-        seed,
-        runtime_ast.nodes[key_function].span.lo,
-        runtime_ast.nodes[key_function].span.hi,
-    )
-    assert vm_program_encoding_round_trips(key_program, function_seed)
-    for index in 0..4u64 {
-        let expected_key_word = chacha_seed_mix(
-            material ^ (0x1e3779b97f4a7c15u64 * (index + 1u64)),
-        )
-        let plain_key = vm_execute_program(key_program, [index], 4096u64)
-        assert plain_key.valid && plain_key.returned && plain_key.value == expected_key_word
-        let encoded_key = vm_execute_encoded_program(
-            key_program, [index], 4096u64, function_seed,
-        )
-        assert encoded_key.valid && encoded_key.returned && encoded_key.value == expected_key_word
     }
-    let (_, eligible, virtualized, _, report) = transform_virtualization(
-        generated,
-        seed,
-        mut name_allocator(runtime_ast, seed, .Mixed, .Alphanumeric),
-    )?
-    assert eligible >= 1u64
-    assert virtualized >= 1u64
-    assert report.contains("bytecode verified")
+}
+
+test "AES-GCM string keys are reproducible without source-hash derivation" {
+    let first = reproducible_string_key(0x123456789abcdef0u64)
+    let repeat = reproducible_string_key(0x123456789abcdef0u64)
+    let other = reproducible_string_key(0x123456789abcdef1u64)
+    assert first.len() == 32u64
+    assert first == repeat
+    assert first != other
 }
 
 test "string reconstruction preserves empty, escaped, nul, and multibyte scalar values" {
@@ -5670,7 +7294,7 @@ test "string reconstruction preserves empty, escaped, nul, and multibyte scalar 
     assert result.string_bytes == 41
     assert result.text.contains("(\"\", ")
     assert !result.text.contains("A\\n")
-    assert result.text.contains("std.text.push_scalar")
+    assert result.text.contains("std.bytes.Bytes.to_str")
     assert !result.text.contains("into_str_lossy()")
     assert !result.text.contains("in []")
 }
@@ -5685,25 +7309,26 @@ test "block strings are preserved intact rather than decoded approximately" {
 test "interpolated string static segments are encoded while dynamic expressions survive" {
     let source = "priv fn render(value: u64) -> str { \"private-prefix-$${value}-private-suffix $$$$tag\" }"
     let ast = parse_ast(source)?
-    let (generated, count, bytes) = transform_strings(
+    let (generated, count, bytes, integrity_checks) = transform_strings(
         source, 67u64, true, mut name_allocator(ast, 67u64, .Opaque, .Alphanumeric),
     )?
     assert count == 1u64
+    assert integrity_checks >= 2u64
     assert bytes > 20u64
     assert !generated.contains("private-prefix")
     assert !generated.contains("private-suffix")
     assert !generated.contains("$$$$tag")
     assert generated.contains("$${value}")
-    assert generated.contains("ChaCha20 string decoder")
+    assert generated.contains(".open(")
     let parsed = parse_ast(generated)?
     let helper_count: u64 = 0
     for node in parsed.nodes {
         if node.kind is .Function && node.name != "render" { helper_count += 1u64 }
     }
-    assert helper_count == 4u64
+    assert helper_count == 2u64
 }
 
-test "long interpolated static segments use shared ChaCha20 blocks" {
+test "long interpolated static segments use the shared AES-GCM decoder" {
     let prefix = "loop-decoder-prefix-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789"
     let suffix = "loop-decoder-suffix-ABCDEFGHIJKLMNOPQRSTUVWXYZ-abcdefghijklmnopqrstuvwxyz-9876543210-ABCDEFGHIJKLMNOPQRSTUVWXYZ-abcdefghijklmnopqrstuvwxyz-9876543210"
     let source = "priv fn render(value: u64) -> str { \"${prefix}-$${value}-${suffix}\" }"
@@ -5725,8 +7350,8 @@ test "long interpolated static segments use shared ChaCha20 blocks" {
     assert result.string_bytes > 200u64
     assert !result.text.contains("loop-decoder-prefix")
     assert !result.text.contains("loop-decoder-suffix")
-    assert result.text.contains("0x61707865u32")
-    assert result.text.contains("0x1e3779b97f4a7c15u64")
+    assert result.text.contains(".open(")
+    assert !result.text.contains("source_hash")
     assert result.text.contains("$${value}")
     let _ = parse_ast(result.text)?
 }
@@ -5750,9 +7375,8 @@ test "string ciphertext and key expansion vary with the build seed" {
     assert first.strings == 2
     assert second.strings == 2
     assert first.text != second.text
-    assert first.text.contains("ChaCha20 string decoder")
-    assert second.text.contains("ChaCha20 string decoder")
-    assert first.text.contains("let material: u64")
+    assert first.text.contains(".open(")
+    assert second.text.contains(".open(")
     assert !first.text.contains("\"first\"")
     assert !first.text.contains("second λ")
     let first_ast = parse_ast(first.text)?
@@ -5760,7 +7384,7 @@ test "string ciphertext and key expansion vary with the build seed" {
     for node in first_ast.nodes {
         if node.kind is .Function && node.name != "pair" { decoder_functions += 1u64 }
     }
-    assert decoder_functions == 4u64
+    assert decoder_functions == 2u64
     assert !first.text.contains("_obf_")
     assert !second.text.contains("_obf_")
 }
@@ -5768,9 +7392,15 @@ test "string ciphertext and key expansion vary with the build seed" {
 test "short strings use the shared decoder without per-literal helpers" {
     let result = obfuscate("priv fn text() -> str { \"abc\" }", 2, [])?
     assert result.strings == 1
-    assert result.text.contains("std.text.push_scalar")
-    assert result.text.contains("ChaCha20 string decoder")
-    assert result.text.contains("for i in 0..64u64")
+    assert result.text.contains("std.bytes.Bytes.to_str")
+    assert result.text.contains(".open(")
+    assert !result.text.contains("in 0..64u64")
+    let ast = parse_ast(result.text)?
+    let helper_functions: u64 = 0u64
+    for node in ast.nodes {
+        if node.kind is .Function && node.name != "text" { helper_functions += 1u64 }
+    }
+    assert helper_functions == 2u64
 }
 
 test "decimal integer literals become equivalent hexadecimal literals" {
@@ -5913,6 +7543,27 @@ test "typed data-flow temporaries remain eligible for VM virtualization" {
     assert result.virtualization_skipped == 0u64
     assert !result.text.contains("let result")
     assert result.text.contains("Vec.filled")
+    let _ = parse_ast(result.text)?
+}
+
+test "VM wrappers pass u64 arguments without an invalid identity conversion" {
+    let result = obfuscate_with_config(
+        "priv fn increment(value: u64) -> u64 { value + 1u64 }",
+        23u64,
+        [],
+        TransformConfig {
+            rename: false,
+            strings: false,
+            numbers: false,
+            control_flow: false,
+            booleans: false,
+            comparisons: false,
+            virtualize: true,
+        },
+    )?
+    assert result.virtualized == 1u64
+    assert !result.text.contains("value.to_u64()")
+    assert result.text.contains("[value]")
     let _ = parse_ast(result.text)?
 }
 
@@ -6377,7 +8028,7 @@ test "expression disabling retains only hexadecimal integer literal rewriting" {
     assert !result.text.contains(" * ")
 }
 
-test "aggressive preset budget selects direct decoding for longer literals" {
+test "string protection shares the same authenticated decoder across preset strengths" {
     let source = "priv fn text() -> str { \"abcdefghijklmnopqrstuvwxyz0123456789\" }"
     let balanced = obfuscate_with_config(
         source,
@@ -6416,14 +8067,9 @@ test "aggressive preset budget selects direct decoding for longer literals" {
         },
     )?
     assert balanced.strings == 1u64 && aggressive.strings == 1u64
-    assert balanced.text.contains("for i in 0..8u64")
-    assert balanced.text.contains("for _round in 0..10u64")
-    assert balanced.text.contains("for i in 0..64u64")
-    assert !aggressive.text.contains("for i in 0..8u64")
-    assert !aggressive.text.contains("for _round in 0..10u64")
-    assert !aggressive.text.contains("for i in 0..64u64")
-    assert !aggressive.text.contains("for ")
-    assert balanced.text != aggressive.text
+    assert balanced.text.contains(".open(")
+    assert aggressive.text.contains(".open(")
+    assert balanced.text == aggressive.text
 }
 
 
@@ -6449,8 +8095,30 @@ test "opaque guards preserve output structure and depend on runtime parameters" 
     )?
     assert result.opaque_predicates == 1u64
     assert result.text.contains("2147483647u64")
+    assert result.text.contains("while ")
     assert result.text.contains("assert(")
     assert result.text.contains("value * 3u64 + 7u64")
     assert result.text.contains("value - 2i64")
     let _ = parse_ast(result.text)?
+}
+
+test "Linux debugger status parsing distinguishes traced and ordinary processes" {
+    assert !transform_proc_status_is_traced("Name:\tprogram\nTracerPid:\t0\n")
+    assert transform_proc_status_is_traced("Name:\tprogram\nTracerPid:\t1234\n")
+    assert transform_proc_status_is_traced("TracerPid:\t0009\n")
+    assert !transform_proc_status_is_traced("Name:\tTracerPid: 7\n")
+}
+
+test "optional anti-debug adapter adds a capability contract to main" {
+    let source = "namespace anti_debug.probe\npub fn main() -> u8 { 0u8 }"
+    let ast = parse_ast(source)?
+    let (output, checks) = transform_anti_debug(
+        source,
+        mut name_allocator(ast, 0x92a51u64, .Mixed, .Alphanumeric),
+    )?
+    assert checks == 1u64
+    assert output.contains("needs { std.sys.Fs }")
+    assert output.contains("if ")
+    assert output.contains("/proc/self/status")
+    let _ = parse_ast(output)?
 }

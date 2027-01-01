@@ -1,0 +1,73 @@
+namespace fibrin.modules.integrity
+
+pub struct ProtectedTableReaderNames {
+    pub decoder: str
+    pub tag: str
+    pub table: str
+    pub element_type: str
+    pub index: str
+    pub encoded: str
+    pub state: str
+    pub expected: str
+}
+
+@overflow(wrap)
+pub fn table_integrity_tag(encoded_value: u64, index: u64, salt: u64) -> u64 {
+    let state: u64 = 14695981039346656037u64 ^ salt
+    state = (state ^ index) * 1099511628211u64
+    state = (state ^ encoded_value) * 1099511628211u64
+    state = state ^ (state >> 33u64)
+    state *= 0xff51afd7ed558ccdu64
+    state = state ^ (state >> 33u64)
+    state *= 0xc4ceb9fe1a85ec53u64
+    state ^ (state >> 33u64)
+}
+
+pub fn protected_table_reader_source(
+    names: ProtectedTableReaderNames,
+    salt: u64,
+    mask_literal: str,
+    tags: [u64],
+) -> str {
+    let decoder_name = names.decoder
+    let tag_name = names.tag
+    let table_name = names.table
+    let element_type = names.element_type
+    let index_name = names.index
+    let encoded_name = names.encoded
+    let state_name = names.state
+    let expected_name = names.expected
+    let encoded_as_u64 = if element_type == "u64" {
+        "${encoded_name}"
+    } else {
+        "${encoded_name}.to_u64()"
+    }
+    let output = "priv const ${tag_name}: [u64; ${tags.len()}] = ["
+    for index in 0..tags.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${tags[index]}u64")
+    }
+    output.push("]\n@overflow(wrap)\n")
+    output.push("priv fn ${decoder_name}(${index_name}: u64) -> ${element_type} {\n")
+    output.push("    if ${index_name} >= ${tags.len()}u64 { assert(false) }\n")
+    output.push("    let ${encoded_name}: ${element_type} = ${table_name}[${index_name}]\n")
+    output.push("    let ${state_name}: u64 = 14695981039346656037u64 ^ ${salt}u64\n")
+    output.push("    ${state_name} = (${state_name} ^ ${index_name}) * 1099511628211u64\n")
+    output.push("    ${state_name} = (${state_name} ^ ${encoded_as_u64}) * 1099511628211u64\n")
+    output.push("    ${state_name} = ${state_name} ^ (${state_name} >> 33u64)\n")
+    output.push("    ${state_name} *= 0xff51afd7ed558ccdu64\n")
+    output.push("    ${state_name} = ${state_name} ^ (${state_name} >> 33u64)\n")
+    output.push("    ${state_name} *= 0xc4ceb9fe1a85ec53u64\n")
+    output.push("    ${state_name} = ${state_name} ^ (${state_name} >> 33u64)\n")
+    output.push("    let ${expected_name}: u64 = ${tag_name}[${index_name}]\n")
+    output.push("    if ${state_name} != ${expected_name} { assert(false) }\n")
+    output.push("    ${encoded_name} ^ ${mask_literal}\n}\n")
+    output
+}
+
+test "table integrity tags bind both the entry and its index" {
+    let expected = table_integrity_tag(0x123456789abcdef0u64, 3u64, 7u64)
+    assert expected == table_integrity_tag(0x123456789abcdef0u64, 3u64, 7u64)
+    assert expected != table_integrity_tag(0x123456789abcdef1u64, 3u64, 7u64)
+    assert expected != table_integrity_tag(0x123456789abcdef0u64, 4u64, 7u64)
+}

@@ -30,6 +30,7 @@ pub struct AstSymbol {
     pub visible_from: u64
     pub kind: AstSymbolKind
     pub visibility: AstVisibility
+    pub pattern_field: str = ""
 }
 
 @derive(Copy)
@@ -46,6 +47,211 @@ pub struct SemanticModel {
     pub symbols: Vec<AstSymbol>
     pub references: Vec<AstReference>
     pub unresolved: u64
+}
+
+priv struct SemanticPatternBinding {
+    name: str
+    span: AstSpan
+    shorthand_field: str
+}
+
+priv fn semantic_push_pattern_binding(
+    ast: Ast,
+    token_index: u64,
+    shorthand_field: str,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    let token = ast.tokens[token_index]
+    let name = token_text(ast.source, token).to_owned()
+    if name == "_" || name == "true" || name == "false" { return }
+    bindings.push(SemanticPatternBinding {
+        name,
+        span: ast_span(token.lo, token.hi),
+        shorthand_field: shorthand_field.clone(),
+    })
+}
+
+priv fn semantic_collect_struct_pattern_bindings(
+    ast: Ast,
+    from: u64,
+    to: u64,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    let segment_start = from
+    let token_index = from
+    while token_index < to {
+        let token = ast.tokens[token_index]
+        if is_punct(ast.source, token, "(") || is_punct(ast.source, token, "[") ||
+            is_punct(ast.source, token, "{")
+        {
+            let close = ast.pairs[token_index]
+            if close != std.u64.MAX && close < to {
+                token_index = close + 1u64
+                continue
+            }
+        }
+        if is_punct(ast.source, token, ",") {
+            semantic_collect_struct_pattern_segment(
+                ast, segment_start, token_index, mut bindings,
+            )
+            segment_start = token_index + 1u64
+        }
+        token_index += 1u64
+    }
+    semantic_collect_struct_pattern_segment(ast, segment_start, to, mut bindings)
+}
+
+priv fn semantic_collect_struct_pattern_segment(
+    ast: Ast,
+    from: u64,
+    to: u64,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    if from >= to { return }
+    let colon = for token_index in from..to {
+        let token = ast.tokens[token_index]
+        if is_punct(ast.source, token, "(") || is_punct(ast.source, token, "[") ||
+            is_punct(ast.source, token, "{")
+        {
+            let close = ast.pairs[token_index]
+            if close != std.u64.MAX && close < to {
+                token_index = close + 1u64
+                continue
+            }
+        }
+        if is_punct(ast.source, token, ":") { break token_index }
+    } else { std.u64.MAX }
+    if colon != std.u64.MAX {
+        semantic_collect_pattern_bindings(ast, colon + 1u64, to, mut bindings)
+    } else if to == from + 1u64 && ast.tokens[from].kind is .Word {
+        semantic_push_pattern_binding(
+            ast, from, token_text(ast.source, ast.tokens[from]).to_owned(), mut bindings,
+        )
+    }
+}
+
+priv fn semantic_collect_pattern_segment(
+    ast: Ast,
+    from: u64,
+    to: u64,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    if from >= to { return }
+    let first = ast.tokens[from]
+    if (is_punct(ast.source, first, "(") || is_punct(ast.source, first, "[")) &&
+        ast.pairs[from] == to - 1u64
+    {
+        semantic_collect_pattern_bindings(ast, from + 1u64, to - 1u64, mut bindings)
+        return
+    }
+    if is_punct(ast.source, first, ".") {
+        let payload_open = for token_index in from + 1u64..to {
+            if is_punct(ast.source, ast.tokens[token_index], "(") ||
+                is_punct(ast.source, ast.tokens[token_index], "{")
+            { break token_index }
+        } else { std.u64.MAX }
+        if payload_open != std.u64.MAX && payload_open < ast.pairs.len() {
+            let payload_close = ast.pairs[payload_open]
+            if payload_close != std.u64.MAX && payload_close < to {
+                if is_punct(ast.source, ast.tokens[payload_open], "(") {
+                    semantic_collect_pattern_bindings(
+                        ast, payload_open + 1u64, payload_close, mut bindings,
+                    )
+                } else if is_punct(ast.source, ast.tokens[payload_open], "{") {
+                    semantic_collect_struct_pattern_bindings(
+                        ast, payload_open + 1u64, payload_close, mut bindings,
+                    )
+                }
+            }
+        }
+        return
+    }
+    if first.kind is .Word {
+        let fields_open = for token_index in from + 1u64..to {
+            if is_punct(ast.source, ast.tokens[token_index], "{") { break token_index }
+        } else { std.u64.MAX }
+        if fields_open != std.u64.MAX && fields_open < ast.pairs.len() {
+            let fields_close = ast.pairs[fields_open]
+            if fields_close != std.u64.MAX && fields_close == to - 1u64 {
+                semantic_collect_struct_pattern_bindings(
+                    ast, fields_open + 1u64, fields_close, mut bindings,
+                )
+                return
+            }
+        }
+    }
+    if to == from + 1u64 && first.kind is .Word {
+        semantic_push_pattern_binding(ast, from, "", mut bindings)
+    }
+}
+
+priv fn semantic_collect_pattern_bindings(
+    ast: Ast,
+    from: u64,
+    to: u64,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    let segment_start = from
+    let token_index = from
+    while token_index < to {
+        let token = ast.tokens[token_index]
+        if is_punct(ast.source, token, "(") || is_punct(ast.source, token, "[") ||
+            is_punct(ast.source, token, "{")
+        {
+            let close = ast.pairs[token_index]
+            if close != std.u64.MAX && close < to {
+                token_index = close + 1u64
+                continue
+            }
+        }
+        if is_punct(ast.source, token, ",") {
+            semantic_collect_pattern_segment(ast, segment_start, token_index, mut bindings)
+            segment_start = token_index + 1u64
+        }
+        token_index += 1u64
+    }
+    semantic_collect_pattern_segment(ast, segment_start, to, mut bindings)
+}
+
+priv fn semantic_pattern_bindings(ast: Ast, span: AstSpan) -> Vec<SemanticPatternBinding> {
+    let from = std.u64.MAX
+    let to: u64 = 0u64
+    for token_index in 0..ast.tokens.len() {
+        let token = ast.tokens[token_index]
+        if token.lo < span.lo || token.hi > span.hi { continue }
+        if from == std.u64.MAX { from = token_index }
+        to = token_index + 1u64
+    }
+    let bindings: Vec<SemanticPatternBinding> = []
+    if from != std.u64.MAX {
+        semantic_collect_pattern_bindings(ast, from, to, mut bindings)
+    }
+    bindings
+}
+
+priv fn semantic_add_pattern_symbols(
+    ast: Ast,
+    span: AstSpan,
+    declaration: u64,
+    scope: u64,
+    visible_from: u64,
+    mut model: SemanticModel,
+) {
+    for binding in semantic_pattern_bindings(ast, span) {
+        let symbol = semantic_add_symbol(
+            mut model,
+            binding.name,
+            declaration,
+            binding.span,
+            scope,
+            visible_from,
+            .Pattern,
+            .Private,
+        )
+        if binding.shorthand_field != "" {
+            model.symbols[symbol].pattern_field = binding.shorthand_field
+        }
+    }
 }
 
 priv fn semantic_scope(mut model: SemanticModel, parent: u64, owner: u64) -> u64 {
@@ -389,8 +595,6 @@ priv fn semantic_resolve_node(
             let arm_scope = semantic_scope(mut model, scope, arm_id)
             let pattern_id = arm.children[0]
             let pattern = ast.nodes[pattern_id]
-            let binding_name: str = ""
-            let binding_span = ast_span(pattern.span.hi, pattern.span.hi)
             let variant_name: str = ""
             let variant_span = ast_span(pattern.span.lo, pattern.span.lo)
             for token_index in 0..ast.tokens.len() {
@@ -401,23 +605,6 @@ priv fn semantic_resolve_node(
                 {
                     variant_name = token_text(ast.source, token).to_owned()
                     variant_span = ast_span(token.lo, token.hi)
-                    if token_index + 1u64 < ast.tokens.len() &&
-                        is_punct(ast.source, ast.tokens[token_index + 1u64], "(")
-                    {
-                        let open = token_index + 1u64
-                        if open < ast.pairs.len() {
-                            let close = ast.pairs[open]
-                            if close != std.u64.MAX && open + 1u64 < close {
-                                let candidate = ast.tokens[open + 1u64]
-                                if candidate.kind is .Word &&
-                                    token_text(ast.source, candidate) != "_"
-                                {
-                                    binding_name = token_text(ast.source, candidate).to_owned()
-                                    binding_span = ast_span(candidate.lo, candidate.hi)
-                                }
-                            }
-                        }
-                    }
                     break
                 }
             }
@@ -432,32 +619,25 @@ priv fn semantic_resolve_node(
                         span: variant_span,
                     })
                 }
-            } else if pattern.name != "" && pattern.name != "_" &&
-                pattern.name != "true" && pattern.name != "false" &&
-                ast.source[pattern.span.lo..pattern.span.hi] == pattern.name
-            {
-                binding_name = pattern.name.clone()
-                binding_span = pattern.span
             }
-            let binding_symbol = std.u64.MAX
-            if binding_name != "" {
-                binding_symbol = semantic_add_symbol(
+            for binding in semantic_pattern_bindings(ast, pattern.span) {
+                let binding_symbol = semantic_add_symbol(
                     mut model,
-                    binding_name,
+                    binding.name,
                     pattern_id,
-                    binding_span,
+                    binding.span,
                     arm_scope,
                     pattern.span.lo,
                     .Pattern,
                     .Private,
                 )
-                // Match guards are retained in the pattern span by this small
-                // parser. Bind their identifier uses explicitly so the local
-                // is renamed atomically with the pattern declaration.
+                if binding.shorthand_field != "" {
+                    model.symbols[binding_symbol].pattern_field = binding.shorthand_field
+                }
                 for token in ast.tokens {
-                    if token.lo <= binding_span.lo || token.lo < pattern.span.lo ||
+                    if token.lo <= binding.span.lo || token.lo < pattern.span.lo ||
                         token.hi > pattern.span.hi || !(token.kind is .Word) ||
-                        token_text(ast.source, token) != binding_name
+                        token_text(ast.source, token) != binding.name
                     { continue }
                     model.references.push(AstReference {
                         node: pattern_id,
@@ -522,7 +702,16 @@ priv fn semantic_resolve_node(
                 for grandchild in child_node.children {
                     semantic_resolve_node(ast, grandchild, block_scope, mut model)
                 }
-                if child_node.name != "" && child_node.name != "_" {
+                if child_node.op == "destructure" {
+                    semantic_add_pattern_symbols(
+                        ast,
+                        child_node.name_span,
+                        child,
+                        block_scope,
+                        child_node.span.hi,
+                        mut model,
+                    )
+                } else if child_node.name != "" && child_node.name != "_" {
                     let visible = if child_node.children.len() > 0 {
                         let value = ast.nodes[child_node.children[0]]
                         if value.kind is .Type { child_node.span.hi } else { value.span.hi }
@@ -578,18 +767,12 @@ priv fn semantic_resolve_node(
         let loop_scope = semantic_scope(mut model, scope, node_id)
         if node.children.len() > 0 {
             let pattern = ast.nodes[node.children[0]]
-            if pattern.name != "" && pattern.name != "_" {
-                let _ = semantic_add_symbol(
-                    mut model,
-                    pattern.name,
-                    node.children[0],
-                    pattern.span,
-                    loop_scope,
-                    if node.children.len() > 2 { ast.nodes[node.children[2]].span.lo } else { node.span.hi },
-                    .Pattern,
-                    .Private,
-                )
-            }
+            let visible_from = if node.children.len() > 2 {
+                ast.nodes[node.children[2]].span.lo
+            } else { node.span.hi }
+            semantic_add_pattern_symbols(
+                ast, pattern.span, node.children[0], loop_scope, visible_from, mut model,
+            )
         }
         if node.children.len() > 2 {
             semantic_resolve_node(ast, node.children[2], loop_scope, mut model)
@@ -601,22 +784,9 @@ priv fn semantic_resolve_node(
         for child in node.children {
             let pattern = ast.nodes[child]
             if pattern.kind is .Pattern {
-                let pattern_text = ast.source[pattern.span.lo..pattern.span.hi]
-                if pattern.name != "" && pattern.name != "_" &&
-                    pattern.name != "true" && pattern.name != "false" &&
-                    pattern_text == pattern.name
-                {
-                    let _ = semantic_add_symbol(
-                        mut model,
-                        pattern.name,
-                        child,
-                        pattern.span,
-                        arm_scope,
-                        pattern.span.hi,
-                        .Pattern,
-                        .Private,
-                    )
-                }
+                semantic_add_pattern_symbols(
+                    ast, pattern.span, child, arm_scope, pattern.span.hi, mut model,
+                )
             } else {
                 semantic_resolve_node(ast, child, arm_scope, mut model)
             }

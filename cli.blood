@@ -20,11 +20,16 @@ priv struct ProjectReport {
     priv data_flow_operands: u64
     priv data_flow_dependencies: u64
     priv encoded_locals: u64
+    priv encoded_xor_expressions: u64
+    priv encoded_tables: u64
+    priv indirect_calls: u64
+    priv integrity_checks: u64
     priv virtualization_eligible: u64
     priv virtualized: u64
     priv virtualization_skipped: u64
     priv virtualization_report: str
     priv opaque_predicates: u64
+    priv anti_debug_checks: u64
     priv conditionals: u64
     priv loops: u64
     priv flattened: u64
@@ -46,18 +51,19 @@ priv fn help() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let text = ""
     text.push("fibrin 0.1.0 (Blood 0.0.23)\n")
     text.push("Usage:\n")
-    text.push("  fibrin obfuscate <input.blood|project-dir> -o <output.blood|output-dir> [--preset safe|balanced|aggressive|hardened] [--names compact|opaque|mixed|contextual] [--name-charset letters|alphanumeric] [--mapping FILE] [--recursive] [--seed N] [--preserve NAME] [--data-flow|--no-data-flow] [--data-encoding|--no-data-encoding] [--virtualize|--no-virtualize] [--minify|--no-minify] [--opaque|--no-opaque] [--no-rename] [--no-strings] [--no-numbers] [--no-expressions] [--no-booleans] [--no-comparisons] [--no-control-flow] [--flatten] [--dry-run] [--overwrite] [--report]\n")
+    text.push("  fibrin obfuscate <input.blood|project-dir> -o <output.blood|output-dir> [--preset safe|balanced|aggressive|hardened] [--names compact|opaque|mixed|contextual] [--name-charset letters|alphanumeric] [--mapping FILE] [--recursive] [--seed N] [--preserve NAME] [--data-flow|--no-data-flow] [--data-encoding|--no-data-encoding] [--indirect-calls|--no-indirect-calls] [--virtualize|--no-virtualize] [--minify|--no-minify] [--opaque|--no-opaque] [--anti-debug] [--no-rename] [--no-strings] [--no-numbers] [--no-expressions] [--no-booleans] [--no-comparisons] [--no-control-flow] [--flatten] [--dry-run] [--overwrite] [--report]\n")
     text.push("  fibrin ast <input.blood> [--tree] [--symbols]\n")
     text.push("  fibrin inspect <input.blood>\n")
     text.push("  fibrin verify <input.blood>\n")
     text.push("  fibrin version\n")
     text.push("  fibrin help\n\n")
-    text.push("Passes: semantic names; runtime string encryption and numeric encoding; data-flow and control-flow restructuring; token-preserving minification; invariant-based opaque predicates; program-wide VM virtualization.\n")
+    text.push("Passes: semantic names; AES-256-GCM protected strings; numeric, local, and private integer-table encoding; data-flow and control-flow restructuring; multi-target private-call dispatch; token-preserving minification; modular-exponent opaque predicates; program-wide VM virtualization.\n")
+    text.push("String ciphertext is authenticated before plaintext is released. The key is embedded in output source and can be extracted by a source analyst. Explicit --seed builds are reproducible, not secret; builds without --seed use an independent OS-random key per source file. Optional --anti-debug adds a Linux /proc/self/status TracerPid check to main, adds std.sys.Fs to main's needs contract, and fails open when procfs is unavailable.\n")
     text.push("`ast` prints the parsed AST; `--symbols` adds declaration identities and resolved references.\n")
     text.push("Recursive project output preserves the package manifest, directory layout, non-source files, and symlinks. Cross-file private-symbol renaming is conservative.\n")
     text.push("VM virtualization lifts eligible public and private functions into one bytecode image, one entry table, and one shared runtime. Project builds run source transformations first; VM-eligible bodies are protected individually while native fallbacks still receive CFG and opaque-predicate passes. Recursive functions remain native until VM CALL/RET frames are implemented. Unsupported effects and language constructs remain native and receive explicit skip reasons.\n")
     text.push("`verify` invokes `blood check`; it does not claim behavioral equivalence.\n")
-    text.push("Without --seed, each build uses fresh operating-system randomness and prints the seed for reproduction. Pass --seed N for deterministic output.\n")
+    text.push("Without --seed, each build uses independent OS randomness for layout and string keys; the reported layout seed alone cannot reproduce that output. Pass --seed N for deterministic output, including string protection.\n")
     std.sys.Stdio.write_out(text)?
     0
 }
@@ -92,6 +98,7 @@ priv fn report(
         !config.flatten && !config.aggressive && config.private_functions &&
         !config.data_flow &&
         !config.virtualize && !config.minify && !config.opaque_predicates &&
+        !config.anti_debug &&
         config.name_strategy is .Mixed &&
         config.name_character_set is .Alphanumeric
     {
@@ -196,6 +203,56 @@ priv fn project_find_text(source: str, wanted: str, start: u64) -> u64 {
     std.u64.MAX
 }
 
+priv fn project_manifest_enable_fs(source: str) -> str fails { FrontendError } {
+    let output = source.clone()
+    for field in ["caps:", "test_caps:"] {
+        let field_at = project_find_text(output, field, 0u64)
+        if field_at == std.u64.MAX {
+            if field != "caps:" { continue }
+            let closing = for at in 0..output.len() {
+                if output.byte(at) == 125u8 { break at }
+            } else { std.u64.MAX }
+            if closing == std.u64.MAX {
+                fail FrontendError {
+                    kind: .Unsupported,
+                    at: 0u64,
+                    message: "cannot add std.sys.Fs to an invalid package manifest",
+                }
+            }
+            let updated = ""
+            updated.push(output[0..closing])
+            updated.push("    caps: [.Fs]\n")
+            updated.push(output[closing..])
+            output = updated
+            continue
+        }
+        let opening = for at in field_at + field.len()..output.len() {
+            if output.byte(at) == 91u8 { break at }
+        } else { std.u64.MAX }
+        let closing = if opening == std.u64.MAX {
+            std.u64.MAX
+        } else {
+            project_find_text(output, "]", opening + 1u64)
+        }
+        if opening == std.u64.MAX || closing == std.u64.MAX {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: field_at,
+                message: "cannot add std.sys.Fs to an invalid package capability list",
+            }
+        }
+        let contents = output[opening + 1u64..closing]
+        if contents.contains(".Fs") { continue }
+        let addition = if contents.trim() == "" { ".Fs" } else { ", .Fs" }
+        let updated = ""
+        updated.push(output[0..closing])
+        updated.push(addition)
+        updated.push(output[closing..])
+        output = updated
+    }
+    output
+}
+
 priv fn project_virtualize_sources(
     source_files: [str],
     seed: u64,
@@ -297,12 +354,13 @@ priv fn project_transform(
     input: str,
     output: str,
     seed: u64,
+    randomize_string_keys: bool,
     preserve: [str],
     config: TransformConfig,
     dry_run: bool,
 ) -> ProjectReport
-    needs { std.sys.Fs }
-    fails { std.sys.IoError, std.Malformed, FrontendError }
+    needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, FrontendError }
 {
     let project_config = TransformConfig {
         rename: config.rename,
@@ -316,6 +374,7 @@ priv fn project_transform(
         comparisons: config.comparisons,
         data_flow: config.data_flow,
         data_encoding: config.data_encoding,
+        private_call_indirection: config.private_call_indirection,
         // A project has one VM emission point after every source file has
         // completed source-level rewriting. Do not emit per-file interpreters.
         virtualize: false,
@@ -327,6 +386,7 @@ priv fn project_transform(
         name_character_set: config.name_character_set,
         minify: false,
         opaque_predicates: config.opaque_predicates,
+        anti_debug: config.anti_debug,
     }
     let root = std.sys.Fs.resolve(input)?
     let output_root = std.sys.Fs.resolve(output)?
@@ -351,6 +411,14 @@ priv fn project_transform(
             message: "project input must contain a package.blood manifest",
         }
     }
+    if config.anti_debug {
+        for index in 0..entries.len() {
+            if entries[index].relative_path != "package.blood" { continue }
+            let manifest_path = std.path.join(root, "package.blood")
+            let manifest = std.sys.Fs.read_text(manifest_path)?
+            entries[index].transformed_source = project_manifest_enable_fs(manifest)?
+        }
+    }
 
     let report = ProjectReport {
         source_files: 0,
@@ -365,11 +433,16 @@ priv fn project_transform(
         data_flow_operands: 0,
         data_flow_dependencies: 0,
         encoded_locals: 0,
+        encoded_xor_expressions: 0,
+        encoded_tables: 0,
+        indirect_calls: 0,
+        integrity_checks: 0,
         virtualization_eligible: 0,
         virtualized: 0,
         virtualization_skipped: 0,
         virtualization_report: "",
         opaque_predicates: 0,
+        anti_debug_checks: 0,
         conditionals: 0,
         loops: 0,
         flattened: 0,
@@ -418,7 +491,18 @@ priv fn project_transform(
         if !(kind is .File) || !project_is_blood_source(relative_path) { continue }
         let source = entries[i].transformed_source.clone()
         let file_seed = ((seed % 4294967291u64) + (i % 4294967291u64)) % 4294967291u64
-        let result = obfuscate_with_config(source, file_seed, preserve, project_config)?
+        let string_key = if randomize_string_keys {
+            std.sys.Random.bytes(32u64)?
+        } else {
+            reproducible_string_key(file_seed)
+        }
+        let result = obfuscate_with_config_and_string_key(
+            source,
+            file_seed,
+            preserve,
+            project_config,
+            string_key.view_of(),
+        )?
         entries[i].is_source = true
         entries[i].transformed_source = result.text.clone()
         report.source_files += 1
@@ -436,10 +520,15 @@ priv fn project_transform(
         report.data_flow_operands += result.data_flow_operands
         report.data_flow_dependencies += result.data_flow_dependencies
         report.encoded_locals += result.encoded_locals
+        report.encoded_xor_expressions += result.encoded_xor_expressions
+        report.encoded_tables += result.encoded_tables
+        report.indirect_calls += result.indirect_calls
+        report.integrity_checks += result.integrity_checks
         report.virtualization_eligible += result.virtualization_eligible
         report.virtualized += result.virtualized
         report.virtualization_skipped += result.virtualization_skipped
         report.opaque_predicates += result.opaque_predicates
+        report.anti_debug_checks += result.anti_debug_checks
         if result.virtualization_report != "" {
             report.virtualization_report.push("${relative_path}:\n${result.virtualization_report}")
         }
@@ -531,6 +620,8 @@ priv fn project_transform(
         } else if entry.kind is .File {
             if entry.is_source {
                 std.sys.Fs.write_atomic(destination, entry.transformed_source)?
+            } else if config.anti_debug && entry.relative_path == "package.blood" {
+                std.sys.Fs.write_atomic(destination, entry.transformed_source)?
             } else {
                 let _ = std.sys.Fs.copy_file_with(
                     source_path,
@@ -575,6 +666,7 @@ priv fn preset_defaults(preset: str) -> TransformConfig {
             aggressive: true,
             data_flow: true,
             data_encoding: true,
+            private_call_indirection: true,
             minify: true,
             opaque_predicates: true,
         }
@@ -587,6 +679,7 @@ priv fn preset_defaults(preset: str) -> TransformConfig {
             aggressive: true,
             data_flow: true,
             data_encoding: true,
+            private_call_indirection: true,
             virtualize: true,
             minify: true,
             opaque_predicates: true,
@@ -658,12 +751,16 @@ pub fn run(args: [str]) -> u8
     let no_data_flow = false
     let data_encoding = false
     let no_data_encoding = false
+    let indirect_calls = false
+    let no_indirect_calls = false
     let virtualize = false
     let no_virtualize = false
     let minify = false
     let no_minify = false
     let opaque = false
     let no_opaque = false
+    let anti_debug = false
+    let no_anti_debug = false
     let name_strategy_set = false
     let no_control_flow = false
     let flatten = false
@@ -786,6 +883,12 @@ pub fn run(args: [str]) -> u8
         } else if arg == "--no-data-encoding" {
             no_data_encoding = true
             i += 1
+        } else if arg == "--indirect-calls" {
+            indirect_calls = true
+            i += 1
+        } else if arg == "--no-indirect-calls" {
+            no_indirect_calls = true
+            i += 1
         } else if arg == "--virtualize" {
             virtualize = true
             i += 1
@@ -803,6 +906,12 @@ pub fn run(args: [str]) -> u8
             i += 1
         } else if arg == "--no-opaque" {
             no_opaque = true
+            i += 1
+        } else if arg == "--anti-debug" {
+            anti_debug = true
+            i += 1
+        } else if arg == "--no-anti-debug" {
+            no_anti_debug = true
             i += 1
         } else if arg == "--no-control-flow" {
             no_control_flow = true
@@ -861,6 +970,8 @@ pub fn run(args: [str]) -> u8
         comparisons: defaults.comparisons && !no_comparisons && !no_expressions,
         data_flow: (defaults.data_flow || data_flow) && !no_data_flow,
         data_encoding: (defaults.data_encoding || data_encoding) && !no_data_encoding,
+        private_call_indirection:
+            (defaults.private_call_indirection || indirect_calls) && !no_indirect_calls,
         virtualize: (defaults.virtualize || virtualize) && !no_virtualize,
         flatten: !no_control_flow && (flatten || defaults.flatten),
         aggressive: defaults.aggressive,
@@ -868,6 +979,7 @@ pub fn run(args: [str]) -> u8
         name_character_set,
         minify: (defaults.minify || minify) && !no_minify,
         opaque_predicates: (defaults.opaque_predicates || opaque) && !no_opaque,
+        anti_debug: anti_debug && !no_anti_debug,
     }
     if std.sys.Fs.stat(input)?.kind is .Dir {
         if !recursive {
@@ -893,7 +1005,9 @@ pub fn run(args: [str]) -> u8
             return 2
         }
         let project = try {
-            project_transform(input, output, seed, preserve.view_of(), config, dry_run)?
+            project_transform(
+                input, output, seed, !seed_set, preserve.view_of(), config, dry_run,
+            )?
         } catch {
             FrontendError { at, message, .. } => {
                 std.sys.Stdio.eprintln("cannot transform project at byte ${at}: ${message}")
@@ -904,7 +1018,7 @@ pub fn run(args: [str]) -> u8
         if mapping_path != "" && !dry_run {
             std.sys.Fs.write_atomic(mapping_path, project.mapping)?
         }
-        std.sys.Stdio.write_out("Build seed: ${seed} (${seed_source}); source files: ${project.source_files}; input bytes: ${project.source_bytes}; generated bytes: ${project.generated_bytes}; declarations renamed: ${project.renamed}; strings: ${project.strings}; numbers: ${project.numbers}; Boolean expressions: ${project.booleans}; comparisons: ${project.comparisons}; data-flow operand blocks: ${project.data_flow_operands}; dependency blocks: ${project.data_flow_dependencies}; encoded integer storage slots: ${project.encoded_locals}; virtualized functions: ${project.virtualized}/${project.virtualization_eligible} eligible (${project.virtualization_skipped} skipped); opaque predicates: ${project.opaque_predicates}; conditionals: ${project.conditionals}; loops: ${project.loops}; expression CFGs flattened: ${project.expression_flattened}; statement CFGs flattened: ${project.statement_flattened}; CFG skips: ${project.skipped_cfg}.\n")?
+        std.sys.Stdio.write_out("Build seed: ${seed} (${seed_source}); source files: ${project.source_files}; input bytes: ${project.source_bytes}; generated bytes: ${project.generated_bytes}; declarations renamed: ${project.renamed}; strings: ${project.strings}; integrity checks: ${project.integrity_checks}; numbers: ${project.numbers}; Boolean expressions: ${project.booleans}; comparisons: ${project.comparisons}; data-flow operand blocks: ${project.data_flow_operands}; dependency blocks: ${project.data_flow_dependencies}; encoded integer storage slots: ${project.encoded_locals}; encoded XOR expressions: ${project.encoded_xor_expressions}; encoded lookup tables: ${project.encoded_tables}; multi-target private dispatch sites: ${project.indirect_calls}; virtualized functions: ${project.virtualized}/${project.virtualization_eligible} eligible (${project.virtualization_skipped} skipped); opaque predicates: ${project.opaque_predicates}; anti-debug checks: ${project.anti_debug_checks}; conditionals: ${project.conditionals}; loops: ${project.loops}; expression CFGs flattened: ${project.expression_flattened}; statement CFGs flattened: ${project.statement_flattened}; CFG skips: ${project.skipped_cfg}.\n")?
         if detailed_report {
             std.sys.Stdio.write_out(project.virtualization_report)?
             for reason in project.skip_reasons {
@@ -914,12 +1028,18 @@ pub fn run(args: [str]) -> u8
         return 0
     }
     let source = std.sys.Fs.read_text(input)?
+    let string_key = if seed_set {
+        reproducible_string_key(seed)
+    } else {
+        std.sys.Random.bytes(32u64)?
+    }
     let result = try {
-        report(
+        obfuscate_with_config_and_string_key(
             source,
             seed,
             preserve.view_of(),
             config,
+            string_key.view_of(),
         )?
     } catch {
         FrontendError { at, message, .. } => {
@@ -927,7 +1047,7 @@ pub fn run(args: [str]) -> u8
             return 1
         }
     }
-    let summary = "Build seed: ${seed} (${seed_source}); functions analyzed: ${result.functions}; declarations renamed: ${result.renamed}; strings encoded: ${result.strings} (${result.string_bytes} bytes); numeric literals transformed: ${result.numbers} (${result.number_expressions} expression forms); boolean expressions transformed: ${result.boolean_expressions}; comparisons transformed: ${result.comparison_expressions}; data-flow operand blocks: ${result.data_flow_operands}; dependency blocks: ${result.data_flow_dependencies}; encoded integer storage slots: ${result.encoded_locals}; virtualized functions: ${result.virtualized}/${result.virtualization_eligible} eligible (${result.virtualization_skipped} skipped); opaque predicates: ${result.opaque_predicates}; conditionals restructured: ${result.control_flow}; while loops restructured: ${result.loops_restructured}; expression CFGs flattened: ${result.expression_flattened_functions}; statement CFGs flattened: ${result.statement_flattened_functions}; CFG functions skipped: ${result.cfg_skipped}; preserved bindings: ${result.skipped}.\n"
+    let summary = "Build seed: ${seed} (${seed_source}); functions analyzed: ${result.functions}; declarations renamed: ${result.renamed}; strings encoded: ${result.strings} (${result.string_bytes} bytes); integrity checks: ${result.integrity_checks}; numeric literals transformed: ${result.numbers} (${result.number_expressions} expression forms); boolean expressions transformed: ${result.boolean_expressions}; comparisons transformed: ${result.comparison_expressions}; data-flow operand blocks: ${result.data_flow_operands}; dependency blocks: ${result.data_flow_dependencies}; encoded integer storage slots: ${result.encoded_locals}; encoded XOR expressions: ${result.encoded_xor_expressions}; encoded lookup tables: ${result.encoded_tables}; multi-target private dispatch sites: ${result.indirect_calls}; virtualized functions: ${result.virtualized}/${result.virtualization_eligible} eligible (${result.virtualization_skipped} skipped); opaque predicates: ${result.opaque_predicates}; anti-debug checks: ${result.anti_debug_checks}; conditionals restructured: ${result.control_flow}; while loops restructured: ${result.loops_restructured}; expression CFGs flattened: ${result.expression_flattened_functions}; statement CFGs flattened: ${result.statement_flattened_functions}; CFG functions skipped: ${result.cfg_skipped}; preserved bindings: ${result.skipped}.\n"
     if dry_run {
         std.sys.Stdio.write_out("Dry run: ${summary}")?
         return 0
@@ -973,14 +1093,17 @@ test "presets enable distinct conservative and aggressive behavior" {
     assert balanced.control_flow
     assert balanced.flatten
     assert balanced.data_encoding
+    assert !balanced.private_call_indirection
     assert !balanced.aggressive
     assert aggressive.control_flow
     assert aggressive.flatten
     assert aggressive.data_encoding
+    assert aggressive.private_call_indirection
     assert aggressive.aggressive && aggressive.minify && aggressive.opaque_predicates
     assert !balanced.opaque_predicates
     assert hardened.control_flow && hardened.flatten && hardened.aggressive
     assert hardened.data_flow && hardened.data_encoding && hardened.virtualize && hardened.minify
+    assert hardened.private_call_indirection
     assert hardened.opaque_predicates
     assert hardened.name_strategy is .Opaque
 }

@@ -71,6 +71,8 @@ pub struct AstNode {
     pub children: Vec<u64> = []
     pub name: str = ""
     pub op: str = ""
+    // Function parameter passing mode: "mut", "move", or empty (read borrow).
+    pub parameter_mode: str = ""
     pub symbol: u64 = std.u64.MAX
     pub visibility: AstVisibility = .Default
     pub generated: bool = false
@@ -275,6 +277,14 @@ priv fn ast_name_at(parser: AstParser, from: u64, to: u64) -> Option<u64> {
     .None
 }
 
+// Keep parameter-mode queries next to the AST representation so every pass
+// consumes the parsed mode instead of reinterpreting source spans or tokens.
+priv fn ast_parameter_is_mutable(ast: Ast, parameter_id: u64) -> bool {
+    if parameter_id >= ast.nodes.len() { return false }
+    let parameter = ast.nodes[parameter_id]
+    parameter.kind is .Parameter && parameter.parameter_mode == "mut"
+}
+
 priv fn ast_add_type(mut parser: AstParser, from: u64, to: u64) -> Option<u64> {
     if from >= to { return .None }
     let span = ast_span(parser.tokens[from].lo, parser.tokens[to - 1].hi)
@@ -300,12 +310,19 @@ priv fn ast_parse_params(mut parser: AstParser, open: u64, close: u64) -> Vec<u6
         if name_at is .None { continue }
         let ni = name_at.unwrap_or(from)
         let span = ast_span(parser.tokens[from].lo, parser.tokens[to - 1].hi)
+        // Preserve parameter passing mode as syntax metadata. The name span
+        // intentionally excludes `mut`/`move`, so consumers must not try to
+        // reconstruct the mode from the identifier token or an adjacent token.
+        let mode = if ast_is_word(parser, from, "mut") { "mut" }
+            else if ast_is_word(parser, from, "move") { "move" }
+            else { "" }
         let children: Vec<u64> = []
         let type_start = if colon_at == std.u64.MAX { to } else { colon_at + 1 }
         if ast_add_type(mut parser, type_start, to) is .Some(type_id) { children.push(type_id) }
-        params.push(ast_add(mut parser, .Parameter, span, ast_text(parser, ni), "", move children))
-        parser.nodes[params[params.len() - 1]].name_span =
-            ast_span(parser.tokens[ni].lo, parser.tokens[ni].hi)
+        let parameter = ast_add(mut parser, .Parameter, span, ast_text(parser, ni), "", move children)
+        parser.nodes[parameter].parameter_mode = mode
+        parser.nodes[parameter].name_span = ast_span(parser.tokens[ni].lo, parser.tokens[ni].hi)
+        params.push(parameter)
     }
     params
 }
@@ -480,7 +497,7 @@ priv fn ast_parse_prefix(mut parser: AstParser, limit: u64) -> u64 {
         if text == "while" { return ast_parse_while(mut parser, limit) }
         if text == "loop" { return ast_parse_loop(mut parser, limit) }
         if text == "return" || text == "break" || text == "continue" || text == "fail" || text == "recur" ||
-            text == "try" || text == "defer" || text == "errdefer" || text == "move"
+            text == "try" || text == "defer" || text == "errdefer" || text == "move" || text == "mut"
         {
             parser.pos += 1
             let kind = if text == "return" { AstKind.Return }
@@ -567,7 +584,7 @@ priv fn ast_parse_expr(mut parser: AstParser, min_prec: u64, limit: u64) -> u64 
     let left = lhs
     while parser.pos < limit {
         let op_text = ast_text(parser, parser.pos)
-        if ast_is_punct(parser, parser.pos, "(") {
+        if ast_is_punct(parser, parser.pos, "(") && !parser.tokens[parser.pos].newline_before {
             let open = parser.pos
             let close = parser.pairs[open]
             if close == std.u64.MAX || close >= limit { break }
@@ -671,7 +688,26 @@ priv fn ast_parse_block(mut parser: AstParser, open: u64, after_open: u64) -> u6
                 name_at = parser.pos
                 binding_op = "mut"
             }
-            if parser.pos < close && parser.tokens[parser.pos].kind is .Word { parser.pos += 1 }
+            let destructured: bool = false
+            if parser.pos < close && parser.tokens[parser.pos].kind is .Word {
+                parser.pos += 1
+                if ast_is_punct(parser, parser.pos, "{") {
+                    let pattern_close = parser.pairs[parser.pos]
+                    if pattern_close != std.u64.MAX && pattern_close < close {
+                        parser.pos = pattern_close + 1u64
+                        destructured = true
+                        binding_op = "destructure"
+                    }
+                }
+            } else if ast_is_punct(parser, parser.pos, "(") {
+                let pattern_close = parser.pairs[parser.pos]
+                if pattern_close != std.u64.MAX && pattern_close < close {
+                    parser.pos = pattern_close + 1u64
+                    destructured = true
+                    binding_op = "destructure"
+                }
+            }
+            let pattern_end = parser.pos
             let declaration_end = parser.pos
             while parser.pos < close && !ast_is_punct(parser, parser.pos, "=") &&
                 !ast_is_punct(parser, parser.pos, ";")
@@ -704,13 +740,16 @@ priv fn ast_parse_block(mut parser: AstParser, open: u64, after_open: u64) -> u6
                 init.push(ast_parse_expr(mut parser, 1, close))
             }
             let hi = if parser.pos > let_at + 1 { parser.tokens[parser.pos - 1].hi } else { parser.tokens[let_at].hi }
-            let name = if name_at < close { ast_text(parser, name_at) } else { "" }
+            let name = if !destructured && name_at < close { ast_text(parser, name_at) } else { "" }
             if type_start != std.u64.MAX && type_start < type_end {
                 if ast_add_type(mut parser, type_start, type_end) is .Some(ty_id) { init.push(ty_id) }
             }
             let let_id = ast_add(mut parser, .Let, ast_span(parser.tokens[let_at].lo, hi), name, binding_op, move init)
-            if name_at < close {
-                parser.nodes[let_id].name_span = ast_span(parser.tokens[name_at].lo, parser.tokens[name_at].hi)
+            if name_at < pattern_end {
+                parser.nodes[let_id].name_span = ast_span(
+                    parser.tokens[name_at].lo,
+                    parser.tokens[pattern_end - 1u64].hi,
+                )
             }
             children.push(let_id)
         } else {
@@ -743,6 +782,9 @@ priv fn ast_parse_if(mut parser: AstParser, limit: u64) -> u64 {
         parser.pos += 1
         let else_branch = if ast_is_word(parser, parser.pos, "if") {
             ast_parse_if(mut parser, limit)
+        } else if ast_is_punct(parser, parser.pos, "{") {
+            let else_open = parser.pos
+            ast_parse_block(mut parser, else_open, else_open + 1u64)
         } else {
             ast_parse_expr(mut parser, 1, limit)
         }
@@ -1503,6 +1545,44 @@ test "AST parser records declarations, parameters, blocks, and expression struct
     assert dump.contains("If")
 }
 
+test "AST parser keeps operators after an else block outside the conditional" {
+    let ast = parse_ast(
+        "priv fn sample(a: u64, b: u64) -> u64 { (if a < b { 1u64 } else { 0u64 } ^ 123u64) }",
+    )?
+    let function = std.u64.MAX
+    for node_id in 0..ast.nodes.len() {
+        if ast.nodes[node_id].kind is .Function && ast.nodes[node_id].name == "sample" {
+            function = node_id
+            break
+        }
+    }
+    assert function != std.u64.MAX
+    let body = std.u64.MAX
+    for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Block { body = child; break }
+    }
+    assert body != std.u64.MAX && ast.nodes[body].children.len() == 1u64
+    let group = ast.nodes[body].children[0]
+    assert ast.nodes[group].kind is .Tuple && ast.nodes[group].children.len() == 1u64
+    let expression = ast.nodes[group].children[0]
+    assert ast.nodes[expression].kind is .Binary && ast.nodes[expression].op == "^"
+    assert ast.nodes[ast.nodes[expression].children[0]].kind is .If
+    assert ast.nodes[ast.nodes[expression].children[1]].kind is .Number
+}
+
+test "AST parser resolves mutable borrow arguments as unary references" {
+    let ast = parse_ast("priv fn update(mut value: u64) -> u64 { value }\npriv fn caller() -> u64 { let state = 1u64; update(mut state) }")?
+    let unary = std.u64.MAX
+    for node in ast.nodes {
+        if node.kind is .Unary && node.op == "mut" {
+            unary = node.children[0]
+            break
+        }
+    }
+    assert unary != std.u64.MAX
+    assert ast.nodes[unary].kind is .Name && ast.nodes[unary].name == "state"
+}
+
 test "AST block parser preserves statements after same-line semicolons" {
     let ast = parse_ast("priv fn sample() -> u64 { let first: u64 = 1u64; let second: u64 = 2u64; first + second }")?
     let body = std.u64.MAX
@@ -1519,6 +1599,52 @@ test "AST block parser preserves statements after same-line semicolons" {
     assert ast.nodes[ast.nodes[body].children[0]].kind is .Let
     assert ast.nodes[ast.nodes[body].children[1]].kind is .Let
     assert ast.nodes[ast.nodes[body].children[2]].kind is .Binary
+}
+
+test "AST parser preserves function parameter passing modes" {
+    let ast = parse_ast("priv fn modes(mut writer: u64, move owned: str, reader: u64) -> u64 { writer }")?
+    let function = std.u64.MAX
+    for node_id in 0..ast.nodes.len() {
+        if ast.nodes[node_id].kind is .Function && ast.nodes[node_id].name == "modes" {
+            function = node_id
+            break
+        }
+    }
+    assert function != std.u64.MAX
+    let parameters: Vec<u64> = []
+    for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Parameter { parameters.push(child) }
+    }
+    assert parameters.len() == 3u64
+    assert ast.nodes[parameters[0u64]].parameter_mode == "mut"
+    assert ast.nodes[parameters[1u64]].parameter_mode == "move"
+    assert ast.nodes[parameters[2u64]].parameter_mode == ""
+    assert ast_parameter_is_mutable(ast, parameters[0u64])
+    assert !ast_parameter_is_mutable(ast, parameters[1u64])
+    assert !ast_parameter_is_mutable(ast, parameters[2u64])
+}
+
+test "AST block parser separates newline-leading parenthesized expressions" {
+    let ast = parse_ast("priv fn signed_mix(value: i64) -> i64 { let scaled = value * -3i64\n (scaled / 2i64) + value }")?
+    let body = std.u64.MAX
+    for node_id in 0..ast.nodes.len() {
+        let node = ast.nodes[node_id]
+        if node.kind is .Function && node.name == "signed_mix" {
+            for child in node.children {
+                if ast.nodes[child].kind is .Block {
+                    body = child
+                    break
+                }
+            }
+        }
+    }
+    assert body != std.u64.MAX
+    assert ast.nodes[body].children.len() == 2u64
+    let declaration = ast.nodes[body].children[0u64]
+    let tail = ast.nodes[body].children[1u64]
+    assert ast.nodes[declaration].kind is .Let
+    assert ast.nodes[tail].kind is .Binary
+    assert ast.nodes[ast.nodes[declaration].children[0u64]].kind is .Binary
 }
 
 test "constant declarations do not consume the following braced item" {

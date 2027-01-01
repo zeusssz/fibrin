@@ -1058,6 +1058,18 @@ priv fn vm_eligibility_reason(ast: Ast, model: SemanticModel, function: u64) -> 
     }
     let body = vm_function_body(ast, function)
     if body == std.u64.MAX { return "function body is not represented" }
+    // Classify mutable parameters before the shared CFG signature check.
+    // cfg_signature_has_effects intentionally treats `mut` as a reason not
+    // to flatten a function, but the VM needs the more specific reason here:
+    // its wrapper passes scalar copies and cannot write through the exclusive
+    // borrow required by Blood's `mut x: T` parameter mode.
+    for child in item.children {
+        if ast.nodes[child].kind is .Parameter &&
+            ast_parameter_is_mutable(ast, child)
+        {
+            return "mutable parameters require caller-storage write-back and remain native"
+        }
+    }
     if cfg_signature_has_effects(ast, function, body) {
         return "effect and failure contracts are not virtualized"
     }
@@ -1080,15 +1092,6 @@ priv fn vm_eligibility_reason(ast: Ast, model: SemanticModel, function: u64) -> 
     for child in item.children {
         let parameter = ast.nodes[child]
         if !(parameter.kind is .Parameter) { continue }
-        let parameter_token = ast_token_index(ast, parameter.name_span)
-        if parameter_token is .Some(index) && index > 0u64 &&
-            is_word(ast.source, ast.tokens[index - 1u64], "mut")
-        {
-            // Blood's `mut x: T` parameter is an exclusive borrow of caller
-            // storage. The VM wrapper currently passes scalar values by value
-            // and cannot write the final register back through that borrow.
-            return "mutable parameters require caller-storage write-back and remain native"
-        }
         if vm_parameter_width(ast, function, child) == 0u64 {
             return "parameters must be bool/fixed-width integer scalars or supported scalar tuples, fixed arrays, and structs"
         }
@@ -2283,6 +2286,25 @@ priv fn vm_reorder_program_blocks(
             old_to_new[old_pc] = reordered.len()
             reordered.push(program.instructions[old_pc])
         }
+
+        // Every basic block that can fall through must preserve its original
+        // successor after layout permutation. This includes conditional blocks
+        // (the untaken branch continues at the inserted jump) and ordinary
+        // blocks that end at a branch target introduced by a predecessor.
+        let last_opcode = program.instructions[block.end - 1u64].opcode
+        if last_opcode != fibrin.modules.vm.vm_opcode_jump() &&
+            last_opcode != fibrin.modules.vm.vm_opcode_return()
+        {
+            if block.end >= instruction_count {
+                return "CFG reordering found a block that falls off bytecode"
+            }
+            reordered.push(VmInstruction {
+                opcode: fibrin.modules.vm.vm_opcode_jump(),
+                a: block.end,
+                b: 0u64,
+                c: 0u64,
+            })
+        }
     }
 
     // Rewrite destinations only after the complete old-to-new mapping exists.
@@ -2519,6 +2541,22 @@ priv fn vm_execute_encoded_program(
             pc = next
         } else if opcode == fibrin.modules.vm.vm_opcode_signed_neg() {
             registers[first] = (-registers[second].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_check_width() {
+            if (second != 8u64 && second != 16u64 && second != 32u64) || third > 1u64 {
+                return VmExecution { value: 0u64, returned: false, valid: false, steps }
+            }
+            if third == 0u64 {
+                if registers[first] >= (1u64 << second) {
+                    return VmExecution { value: 0u64, returned: false, valid: false, steps }
+                }
+            } else {
+                let bound = (1u64 << (second - 1u64)).to_i64()
+                let signed_value = registers[first].to_i64()
+                if signed_value < -bound || signed_value >= bound {
+                    return VmExecution { value: 0u64, returned: false, valid: false, steps }
+                }
+            }
             pc = next
         } else if opcode == fibrin.modules.vm.vm_opcode_signed_shift_right() {
             if registers[third] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
@@ -3095,6 +3133,8 @@ priv fn vm_namespace_for_function(ast: Ast, function: u64) -> str {
 priv fn vm_wrapper_scalar_argument(expression: str, type_name: str) -> str {
     if type_name == "bool" {
         "if ${expression} { 1u64 } else { 0u64 }"
+    } else if type_name == "u64" {
+        expression.clone()
     } else if vm_integer_width_bits(type_name) > 0u64 {
         "${expression}.to_u64()"
     } else {
@@ -3316,6 +3356,10 @@ pub fn transform_virtualization(
     let qualified_blob = "${runtime_namespace}.${blob_name}"
     let qualified_entry_table = "${runtime_namespace}.${entry_table_name}"
     let dispatch_order = vm_dispatch_order_for(runtime_seed, used_opcodes.view_of())
+    if dispatch_order.len() == 0u64 {
+        report.push("VM skipped: no runtime opcodes were discovered; source retained unchanged.\n")
+        return (source.clone(), 0u64, 0u64, 0u64, report)
+    }
 
     for function in 0..original_nodes {
         if !(ast.nodes[function].kind is .Function) { continue }
@@ -3429,4 +3473,14 @@ pub fn transform_virtualization(
     report.push("shared program VM image: ${virtualized} function entries, ${blob.len()} encoded bytes, one interpreter and one entry table\n")
     let _ = parse_ast(with_runtime)?
     (with_runtime, eligible, virtualized, skipped, report)
+}
+
+test "VM preserves operators following an else block" {
+    let source = "priv fn choose(a: u64, b: u64) -> u64 {\n    let encoded = (if a < b { 1u64 } else { 0u64 } ^ 123u64)\n    encoded ^ 123u64\n}"
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let program = vm_test_compile(ast, model, "choose")
+    assert program.reason == ""
+    let result = vm_execute_encoded_program(program, [5u64, 8u64], 1000u64, 31u64)
+    assert result.valid && result.returned && result.value == 1u64
 }
