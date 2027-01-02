@@ -1,0 +1,562 @@
+namespace fibrin
+
+priv fn transform_generated_direct_call(
+    mut ast: Ast,
+    function: u64,
+    argument_names: [str],
+) -> u64 {
+    let callee = ast_add_generated_leaf(
+        mut ast,
+        .Name,
+        ast.nodes[function].name.clone(),
+    )
+    let children: Vec<u64> = [callee]
+    for argument_name in argument_names {
+        children.push(ast_add_generated_leaf(mut ast, .Name, argument_name))
+    }
+    ast_add_generated(mut ast, .Call, "", "", move children)
+}
+
+priv fn transform_opaque_dispatch_predicate(
+    mut ast: Ast,
+    parameter: u64,
+    seed: u64,
+    mut names: NameAllocator,
+) -> u64 {
+    let prime = 2147483647u64
+    let factor = 2u64 + seed % 17u64
+    let residue_name = fresh_name(mut names, .Local)
+    let base_name = fresh_name(mut names, .Local)
+    let exponent_name = fresh_name(mut names, .Local)
+    let power_name = fresh_name(mut names, .Local)
+    let expected_name = fresh_name(mut names, .Local)
+    let byte_zero = ast_add_generated_leaf(mut ast, .Number, "0u64")
+    let residue = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "%",
+        [
+            parameter,
+            ast_add_generated_leaf(mut ast, .Number, "${prime}u64"),
+        ],
+    )
+    let residue_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        residue_name.clone(),
+        "",
+        [ast_add_generated_leaf(mut ast, .Type, "u64"), residue],
+    )
+    let base_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        base_name.clone(),
+        "",
+        [
+            ast_add_generated_leaf(mut ast, .Type, "u64"),
+            ast_add_generated_leaf(mut ast, .Name, residue_name.clone()),
+        ],
+    )
+    let exponent_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        exponent_name.clone(),
+        "",
+        [
+            ast_add_generated_leaf(mut ast, .Type, "u64"),
+            ast_add_generated_leaf(
+                mut ast,
+                .Number,
+                "${(prime - 1u64) * factor}u64",
+            ),
+        ],
+    )
+    let power_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        power_name.clone(),
+        "",
+        [
+            ast_add_generated_leaf(mut ast, .Type, "u64"),
+            ast_add_generated_leaf(mut ast, .Number, "1u64"),
+        ],
+    )
+    let exponent_is_odd = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "==",
+        [
+            ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                "%",
+                [
+                    ast_add_generated_leaf(mut ast, .Name, exponent_name.clone()),
+                    ast_add_generated_leaf(mut ast, .Number, "2u64"),
+                ],
+            ),
+            ast_add_generated_leaf(mut ast, .Number, "1u64"),
+        ],
+    )
+    let multiply_power = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "%",
+        [
+            ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                "*",
+                [
+                    ast_add_generated_leaf(mut ast, .Name, power_name.clone()),
+                    ast_add_generated_leaf(mut ast, .Name, base_name.clone()),
+                ],
+            ),
+            ast_add_generated_leaf(mut ast, .Number, "${prime}u64"),
+        ],
+    )
+    let update_power = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "=",
+        [
+            ast_add_generated_leaf(mut ast, .Name, power_name.clone()),
+            multiply_power,
+        ],
+    )
+    let odd_body = ast_add_generated(mut ast, .Block, "", "", [update_power])
+    let odd_branch = ast_add_generated(
+        mut ast,
+        .If,
+        "",
+        "",
+        [exponent_is_odd, odd_body],
+    )
+    let square_base = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "%",
+        [
+            ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                "*",
+                [
+                    ast_add_generated_leaf(mut ast, .Name, base_name.clone()),
+                    ast_add_generated_leaf(mut ast, .Name, base_name.clone()),
+                ],
+            ),
+            ast_add_generated_leaf(mut ast, .Number, "${prime}u64"),
+        ],
+    )
+    let update_base = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "=",
+        [
+            ast_add_generated_leaf(mut ast, .Name, base_name.clone()),
+            square_base,
+        ],
+    )
+    let halve_exponent = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "/",
+        [
+            ast_add_generated_leaf(mut ast, .Name, exponent_name.clone()),
+            ast_add_generated_leaf(mut ast, .Number, "2u64"),
+        ],
+    )
+    let update_exponent = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "=",
+        [
+            ast_add_generated_leaf(mut ast, .Name, exponent_name.clone()),
+            halve_exponent,
+        ],
+    )
+    let loop_condition = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        ">",
+        [
+            ast_add_generated_leaf(mut ast, .Name, exponent_name.clone()),
+            ast_add_generated_leaf(mut ast, .Number, "0u64"),
+        ],
+    )
+    let loop_body = ast_add_generated(
+        mut ast,
+        .Block,
+        "",
+        "",
+        [odd_branch, update_base, update_exponent],
+    )
+    let modular_power_loop = ast_add_generated(
+        mut ast,
+        .While,
+        "",
+        "",
+        [loop_condition, loop_body],
+    )
+    let is_zero = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "==",
+        [
+            ast_add_generated_leaf(mut ast, .Name, residue_name.clone()),
+            byte_zero,
+        ],
+    )
+    let expected_value = ast_add_generated(
+        mut ast,
+        .If,
+        "",
+        "",
+        [
+            is_zero,
+            ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [ast_add_generated_leaf(mut ast, .Number, "0u64")],
+            ),
+            ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [ast_add_generated_leaf(mut ast, .Number, "1u64")],
+            ),
+        ],
+    )
+    let expected_binding = ast_add_generated(
+        mut ast,
+        .Let,
+        expected_name.clone(),
+        "",
+        [ast_add_generated_leaf(mut ast, .Type, "u64"), expected_value],
+    )
+    let equality = ast_add_generated(
+        mut ast,
+        .Binary,
+        "",
+        "==",
+        [
+            ast_add_generated_leaf(mut ast, .Name, power_name),
+            ast_add_generated_leaf(mut ast, .Name, expected_name),
+        ],
+    )
+    ast_add_generated(
+        mut ast,
+        .Block,
+        "",
+        "",
+        [residue_binding, base_binding, exponent_binding, power_binding,
+         modular_power_loop, expected_binding, equality],
+    )
+}
+
+priv fn transform_private_calls(
+    source: str,
+    plans: [FunctionTransformPlan],
+    mut names: NameAllocator,
+) -> (str, u64) fails { FrontendError } {
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let original_nodes = ast.nodes.len()
+    let groups: Vec<PrivateCallDispatchGroup> = []
+
+    for call_id in 0..original_nodes {
+        let call = ast.nodes[call_id]
+        if !(call.kind is .Call) || call.children.len() == 0u64 { continue }
+        let callee_id = call.children[0]
+        if !(ast.nodes[callee_id].kind is .Name) { continue }
+        let caller = ast_enclosing_function(ast, call_id)
+        let caller_plan = transform_function_plan_index(plans, caller)
+        if caller_plan == std.u64.MAX ||
+            !plans[caller_plan].indirect_call_sites
+        { continue }
+        let target_symbol = for reference in model.references {
+            if reference.node == callee_id { break reference.symbol }
+        } else { std.u64.MAX }
+        if target_symbol == std.u64.MAX || target_symbol >= model.symbols.len() ||
+            !(model.symbols[target_symbol].kind is .Function)
+        { continue }
+        let target_function = model.symbols[target_symbol].declaration
+        if target_function >= ast.nodes.len() { continue }
+        let target_plan = transform_function_plan_index(plans, target_function)
+        if target_plan == std.u64.MAX ||
+            !plans[target_plan].indirect_call_target ||
+            call.children.len() < 2u64 ||
+            call.children.len() - 1u64 !=
+                transform_function_parameter_count(ast, target_function) ||
+            !transform_has_u64_first_parameter(ast, target_function)
+        { continue }
+        let namespace_name = ast_namespace_at(ast, call.span.lo)
+        if namespace_name != ast_namespace_at(ast, ast.nodes[target_function].span.lo) {
+            continue
+        }
+        let signature = transform_private_dispatch_signature(ast, target_function)
+        let group_index = for index in 0..groups.len() {
+            if groups[index].namespace_name == namespace_name &&
+                groups[index].signature == signature
+            { break index }
+        } else { std.u64.MAX }
+        if group_index == std.u64.MAX {
+            groups.push(PrivateCallDispatchGroup {
+                namespace_name,
+                signature,
+                targets: [],
+                route_codes: [],
+            })
+        }
+        let active_group = if group_index == std.u64.MAX {
+            groups.len() - 1u64
+        } else { group_index }
+        let already_present: bool = false
+        for target_index in 0..groups[active_group].targets.len() {
+            if groups[active_group].targets[target_index] == target_function {
+                already_present = true
+                break
+            }
+        }
+        if !already_present {
+            let span = ast.nodes[target_function].span
+            let route_code = vm_function_encoding_seed(
+                names.seed,
+                span.lo,
+                span.hi,
+            ) % 2147483647u64
+            let collision: bool = true
+            while collision {
+                collision = false
+                for existing in groups[active_group].route_codes {
+                    if existing == route_code {
+                        collision = true
+                        route_code = (route_code + 1u64) % 2147483647u64
+                        break
+                    }
+                }
+            }
+            groups[active_group].targets.push(target_function)
+            groups[active_group].route_codes.push(route_code)
+        }
+    }
+
+    let transformed: u64 = 0
+    for call_id in 0..original_nodes {
+        let call = ast.nodes[call_id].clone()
+        if !(call.kind is .Call) || call.children.len() == 0u64 { continue }
+        let callee_id = call.children[0]
+        let callee = ast.nodes[callee_id]
+        if !(callee.kind is .Name) { continue }
+        let caller = ast_enclosing_function(ast, call_id)
+        let caller_plan = transform_function_plan_index(plans, caller)
+        if caller_plan == std.u64.MAX ||
+            !plans[caller_plan].indirect_call_sites
+        { continue }
+
+        let target_symbol = for reference in model.references {
+            if reference.node == callee_id { break reference.symbol }
+        } else { std.u64.MAX }
+        if target_symbol == std.u64.MAX || target_symbol >= model.symbols.len() ||
+            !(model.symbols[target_symbol].kind is .Function)
+        { continue }
+        let target_function = model.symbols[target_symbol].declaration
+        if target_function >= ast.nodes.len() { continue }
+        let target_plan = transform_function_plan_index(plans, target_function)
+        if target_plan == std.u64.MAX ||
+            !plans[target_plan].indirect_call_target ||
+            call.children.len() < 2u64 ||
+            call.children.len() - 1u64 !=
+                transform_function_parameter_count(ast, target_function) ||
+            !transform_has_u64_first_parameter(ast, target_function) ||
+            ast_namespace_at(ast, call.span.lo) !=
+                ast_namespace_at(ast, ast.nodes[target_function].span.lo)
+        { continue }
+
+        let original_children = ast.nodes[call_id].children.clone()
+        let pointer_type = transform_private_dispatch_signature(ast, target_function)
+        let namespace_name = ast_namespace_at(ast, call.span.lo)
+        let group_index = for index in 0..groups.len() {
+            if groups[index].namespace_name == namespace_name &&
+                groups[index].signature == pointer_type
+            { break index }
+        } else { std.u64.MAX }
+        if group_index == std.u64.MAX { continue }
+        let target_index = for index in 0..groups[group_index].targets.len() {
+            if groups[group_index].targets[index] == target_function { break index }
+        } else { std.u64.MAX }
+        if target_index == std.u64.MAX { continue }
+        if groups[group_index].targets.len() < 2u64 { continue }
+        let target_children = ast.nodes[target_function].children.clone()
+        let argument_names: Vec<str> = []
+        let argument_bindings: Vec<u64> = []
+        let argument_index: u64 = 0u64
+        for parameter_id in target_children {
+            let parameter = ast.nodes[parameter_id].clone()
+            if !(parameter.kind is .Parameter) { continue }
+            let parameter_type = for type_id in parameter.children {
+                if ast.nodes[type_id].kind is .Type {
+                    break ast.nodes[type_id].name.clone()
+                }
+            } else { "" }
+            if parameter_type == "" { break }
+            let argument_name = fresh_name(mut names, .Local)
+            let argument_value = ast_clone_flatten_expr(
+                mut ast,
+                original_children[argument_index + 1u64],
+            )
+            let argument_type = ast_add_generated_leaf(
+                mut ast,
+                .Type,
+                parameter_type,
+            )
+            argument_bindings.push(ast_add_generated(
+                mut ast,
+                .Let,
+                argument_name.clone(),
+                "",
+                [argument_type, argument_value],
+            ))
+            argument_names.push(argument_name)
+            argument_index += 1u64
+        }
+        let fallback_chain: u64 = std.u64.MAX
+        let last_target = groups[group_index].targets.len() - 1u64
+        for reverse_index in 0..last_target {
+            let branch_index = last_target - reverse_index - 1u64
+            let selector = ast_add_generated_leaf(
+                mut ast,
+                .Number,
+                "${groups[group_index].route_codes[target_index]}u64",
+            )
+            let branch_route = ast_add_generated_leaf(
+                mut ast,
+                .Number,
+                "${groups[group_index].route_codes[branch_index]}u64",
+            )
+            let condition = ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                "==",
+                [selector, branch_route],
+            )
+            let branch_call = transform_generated_direct_call(
+                mut ast,
+                groups[group_index].targets[branch_index],
+                argument_names.view_of(),
+            )
+            let else_call = if fallback_chain == std.u64.MAX {
+                transform_generated_direct_call(
+                    mut ast,
+                    groups[group_index].targets[last_target],
+                    argument_names.view_of(),
+                )
+            } else { fallback_chain }
+            let then_branch = ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [branch_call],
+            )
+            let else_branch = ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [else_call],
+            )
+            fallback_chain = ast_add_generated(
+                mut ast,
+                .If,
+                "",
+                "",
+                [condition, then_branch, else_branch],
+            )
+        }
+        let selector_value = ast_add_generated_leaf(
+            mut ast,
+            .Name,
+            argument_names[0].clone(),
+        )
+        let opaque_condition = transform_opaque_dispatch_predicate(
+            mut ast,
+            selector_value,
+            vm_function_encoding_seed(
+                names.seed,
+                call.span.lo,
+                call.span.hi,
+            ),
+            mut names,
+        )
+        let chosen_call = transform_generated_direct_call(
+            mut ast,
+            target_function,
+            argument_names.view_of(),
+        )
+        let chosen_branch = ast_add_generated(
+            mut ast,
+            .Block,
+            "",
+            "",
+            [chosen_call],
+        )
+        let fallback_branch = ast_add_generated(
+            mut ast,
+            .Block,
+            "",
+            "",
+            [fallback_chain],
+        )
+        let dispatch_if = ast_add_generated(
+            mut ast,
+            .If,
+            "",
+            "",
+            [opaque_condition, chosen_branch, fallback_branch],
+        )
+        argument_bindings.push(dispatch_if)
+        let replacement = ast_add_generated(
+            mut ast,
+            .Block,
+            "",
+            "",
+            move argument_bindings,
+        )
+        ast_replace_node(mut ast, call_id, replacement)
+        transformed += 1u64
+    }
+    if transformed == 0u64 { return (source.clone(), 0u64) }
+    for node_id in 0..ast.nodes.len() {
+        if ast.nodes[node_id].generated &&
+            ast.nodes[node_id].parent == std.u64.MAX &&
+            node_id != ast.root
+        {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: ast.nodes[node_id].span.lo,
+                message: "private dispatch produced an unattached AST node `${ast.nodes[node_id].name}`",
+            }
+        }
+    }
+    let output = generate_validated_source(ast, false)?
+    (output, transformed)
+}

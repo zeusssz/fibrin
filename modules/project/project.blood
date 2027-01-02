@@ -1,0 +1,514 @@
+namespace fibrin
+
+priv struct ProjectEntry {
+    priv relative_path: str
+    priv kind: std.sys.FileKind
+    priv is_source: bool
+    priv transformed_source: str
+}
+
+priv struct ProjectReport {
+    priv source_files: u64
+    priv source_bytes: u64
+    priv generated_bytes: u64
+    priv mapping: str
+    priv renamed: u64
+    priv strings: u64
+    priv numbers: u64
+    priv booleans: u64
+    priv comparisons: u64
+    priv data_flow_operands: u64
+    priv data_flow_dependencies: u64
+    priv encoded_locals: u64
+    priv encoded_xor_expressions: u64
+    priv encoded_tables: u64
+    priv indirect_calls: u64
+    priv integrity_checks: u64
+    priv virtualization_eligible: u64
+    priv virtualized: u64
+    priv virtualization_skipped: u64
+    priv virtualization_report: str
+    priv opaque_predicates: u64
+    priv anti_debug_checks: u64
+    priv conditionals: u64
+    priv loops: u64
+    priv flattened: u64
+    priv expression_flattened: u64
+    priv statement_flattened: u64
+    priv skipped_cfg: u64
+    priv skip_reasons: Vec<str>
+}
+
+priv struct ProjectVmResult {
+    priv sources: Vec<str>
+    priv eligible: u64
+    priv virtualized: u64
+    priv skipped: u64
+    priv report: str
+}
+
+priv fn project_is_ignored_directory(name: str) -> bool {
+    name == ".git" || name == "target" || name == ".blood"
+}
+
+priv fn project_is_blood_source(relative_path: str) -> bool {
+    if !relative_path.ends_with(".blood") { return false }
+    let leaf_start: u64 = 0
+    for i in 0..relative_path.len() {
+        if relative_path.byte(i) == '/' || relative_path.byte(i) == '\\' {
+            leaf_start = i + 1
+        }
+    }
+    relative_path[leaf_start..] != "package.blood"
+}
+
+priv fn project_collect(
+    root: str,
+    relative_dir: str,
+    mut entries: Vec<ProjectEntry>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = if relative_dir == "" {
+        root.clone()
+    } else {
+        std.path.join(root, relative_dir)
+    }
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.kind is .Dir && project_is_ignored_directory(entry.name) { continue }
+        let relative_path = if relative_dir == "" {
+            entry.name.clone()
+        } else {
+            std.path.join(relative_dir, entry.name)
+        }
+        entries.push(ProjectEntry {
+            relative_path: relative_path.clone(),
+            kind: entry.kind,
+            is_source: false,
+            transformed_source: "",
+        })
+        if entry.kind is .Dir {
+            project_collect(root, relative_path, mut entries)?
+        }
+    }
+}
+
+priv fn project_find_text(source: str, wanted: str, start: u64) -> u64 {
+    if wanted.len() == 0u64 || start > source.len() ||
+        wanted.len() > source.len() - start
+    { return std.u64.MAX }
+    let last = source.len() - wanted.len()
+    for at in start..last + 1u64 {
+        if source[at..at + wanted.len()] == wanted { return at }
+    }
+    std.u64.MAX
+}
+
+priv fn project_manifest_enable_fs(source: str) -> str fails { FrontendError } {
+    let output = source.clone()
+    for field in ["caps:", "test_caps:"] {
+        let field_at = project_find_text(output, field, 0u64)
+        if field_at == std.u64.MAX {
+            if field != "caps:" { continue }
+            let closing = for at in 0..output.len() {
+                if output.byte(at) == 125u8 { break at }
+            } else { std.u64.MAX }
+            if closing == std.u64.MAX {
+                fail FrontendError {
+                    kind: .Unsupported,
+                    at: 0u64,
+                    message: "cannot add std.sys.Fs to an invalid package manifest",
+                }
+            }
+            let updated = ""
+            updated.push(output[0..closing])
+            updated.push("    caps: [.Fs]\n")
+            updated.push(output[closing..])
+            output = updated
+            continue
+        }
+        let opening = for at in field_at + field.len()..output.len() {
+            if output.byte(at) == 91u8 { break at }
+        } else { std.u64.MAX }
+        let closing = if opening == std.u64.MAX {
+            std.u64.MAX
+        } else {
+            project_find_text(output, "]", opening + 1u64)
+        }
+        if opening == std.u64.MAX || closing == std.u64.MAX {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: field_at,
+                message: "cannot add std.sys.Fs to an invalid package capability list",
+            }
+        }
+        let contents = output[opening + 1u64..closing]
+        if contents.contains(".Fs") { continue }
+        let addition = if contents.trim() == "" { ".Fs" } else { ", .Fs" }
+        let updated = ""
+        updated.push(output[0..closing])
+        updated.push(addition)
+        updated.push(output[closing..])
+        output = updated
+    }
+    output
+}
+
+priv fn project_virtualize_sources(
+    source_files: [str],
+    seed: u64,
+    strategy: NameStrategy,
+    character_set: NameCharacterSet,
+) -> ProjectVmResult fails { FrontendError } {
+    if source_files.len() == 0u64 {
+        return ProjectVmResult {
+            sources: [],
+            eligible: 0u64,
+            virtualized: 0u64,
+            skipped: 0u64,
+            report: "",
+        }
+    }
+
+    let combined: str = ""
+    let boundary_markers: Vec<str> = []
+    for source_index in 0..source_files.len() {
+        if source_index > 0u64 {
+            let marker_serial: u64 = 0u64
+            let marker = loop {
+                let candidate = "//__FIBRIN_PROJECT_BOUNDARY_${seed}_${source_index}_${marker_serial}__\n"
+                let collision = for source in source_files {
+                    if source.contains(candidate) { break true }
+                } else { false }
+                if !collision { break candidate }
+                marker_serial += 1u64
+            }
+            boundary_markers.push(marker.clone())
+            if !combined.ends_with("\n") { combined.push("\n") }
+            combined.push(marker)
+        }
+        combined.push(source_files[source_index])
+        if !combined.ends_with("\n") { combined.push("\n") }
+    }
+
+    let combined_ast = parse_ast(combined.clone())?
+    let combined_names = name_allocator(combined_ast, seed, strategy, character_set)
+    let (
+        project_vm_source,
+        eligible,
+        virtualized,
+        skipped,
+        report,
+    ) = transform_virtualization(combined, seed, mut combined_names)?
+
+    let output_sources: Vec<str> = []
+    let split_cursor: u64 = 0u64
+    for boundary_index in 0..boundary_markers.len() {
+        let marker = boundary_markers[boundary_index]
+        let marker_at = project_find_text(project_vm_source, marker, split_cursor)
+        if marker_at == std.u64.MAX {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: split_cursor,
+                message: "project VM source boundary was lost during transformation",
+            }
+        }
+        output_sources.push(project_vm_source[split_cursor..marker_at].clone())
+        split_cursor = marker_at + marker.len()
+    }
+    output_sources.push(project_vm_source[split_cursor..project_vm_source.len()].clone())
+
+    ProjectVmResult {
+        sources: output_sources,
+        eligible,
+        virtualized,
+        skipped,
+        report,
+    }
+}
+
+priv fn project_transform(
+    input: str,
+    output: str,
+    seed: u64,
+    randomize_string_keys: bool,
+    preserve: [str],
+    config: TransformConfig,
+    dry_run: bool,
+) -> ProjectReport
+    needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno, FrontendError }
+{
+    let project_config = TransformConfig {
+        rename: config.rename,
+        strings: config.strings,
+        numbers: config.numbers,
+        expressions: config.expressions,
+        // Per-file preflight protects VM candidates; native fallback functions
+        // still receive the requested source-level control-flow transformations.
+        control_flow: config.control_flow,
+        booleans: config.booleans,
+        comparisons: config.comparisons,
+        data_flow: config.data_flow,
+        data_encoding: config.data_encoding,
+        private_call_indirection: config.private_call_indirection,
+        // A project has one VM emission point after every source file has
+        // completed source-level rewriting. Do not emit per-file interpreters.
+        virtualize: false,
+        defer_virtualization: config.virtualize,
+        flatten: config.flatten,
+        aggressive: config.aggressive,
+        private_functions: false,
+        name_strategy: config.name_strategy,
+        name_character_set: config.name_character_set,
+        minify: false,
+        opaque_predicates: config.opaque_predicates,
+        anti_debug: config.anti_debug,
+    }
+    let root = std.sys.Fs.resolve(input)?
+    let output_root = std.sys.Fs.resolve(output)?
+    let root_prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    if output_root == root || output_root.starts_with(root_prefix) {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: 0,
+            message: "project output must be outside the input project",
+        }
+    }
+    let entries: Vec<ProjectEntry> = []
+    project_collect(root, "", mut entries)?
+    entries.sort_by { left, right => left.relative_path.cmp(right.relative_path) }
+    let manifest_found = for entry in entries {
+        if entry.kind is .File && entry.relative_path == "package.blood" { break true }
+    } else { false }
+    if !manifest_found {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: 0,
+            message: "project input must contain a package.blood manifest",
+        }
+    }
+    if config.anti_debug {
+        for index in 0..entries.len() {
+            if entries[index].relative_path != "package.blood" { continue }
+            let manifest_path = std.path.join(root, "package.blood")
+            let manifest = std.sys.Fs.read_text(manifest_path)?
+            entries[index].transformed_source = project_manifest_enable_fs(manifest)?
+        }
+    }
+
+    let report = ProjectReport {
+        source_files: 0,
+        source_bytes: 0,
+        generated_bytes: 0,
+        mapping: "fibrin project symbol mapping v1\n# path\tsymbol_id\tkind\toriginal\tobfuscated\tdeclaration_byte\n",
+        renamed: 0,
+        strings: 0,
+        numbers: 0,
+        booleans: 0,
+        comparisons: 0,
+        data_flow_operands: 0,
+        data_flow_dependencies: 0,
+        encoded_locals: 0,
+        encoded_xor_expressions: 0,
+        encoded_tables: 0,
+        indirect_calls: 0,
+        integrity_checks: 0,
+        virtualization_eligible: 0,
+        virtualized: 0,
+        virtualization_skipped: 0,
+        virtualization_report: "",
+        opaque_predicates: 0,
+        anti_debug_checks: 0,
+        conditionals: 0,
+        loops: 0,
+        flattened: 0,
+        expression_flattened: 0,
+        statement_flattened: 0,
+        skipped_cfg: 0,
+        skip_reasons: [],
+    }
+    let project_sources: Vec<str> = []
+    let project_paths: Vec<str> = []
+    let project_entry_indices: Vec<u64> = []
+    for i in 0..entries.len() {
+        if !(entries[i].kind is .File) ||
+            !project_is_blood_source(entries[i].relative_path)
+        { continue }
+        let source_path = std.path.join(root, entries[i].relative_path)
+        project_sources.push(std.sys.Fs.read_text(source_path)?)
+        project_paths.push(entries[i].relative_path.clone())
+        project_entry_indices.push(i)
+    }
+    let project_renames = if config.rename && config.private_functions {
+        rename_project_private_sources(
+            project_sources,
+            project_paths,
+            seed,
+            preserve,
+            config.name_strategy,
+            config.name_character_set,
+        )?
+    } else {
+        ProjectRenameResult {
+            sources: project_sources.clone(),
+            mapping: "",
+            renamed: 0,
+        }
+    }
+    report.renamed += project_renames.renamed
+    report.mapping.push(project_renames.mapping)
+    for i in 0..project_entry_indices.len() {
+        entries[project_entry_indices[i]].transformed_source =
+            project_renames.sources[i].clone()
+    }
+    for i in 0..entries.len() {
+        let kind = entries[i].kind
+        let relative_path = entries[i].relative_path.clone()
+        if !(kind is .File) || !project_is_blood_source(relative_path) { continue }
+        let source = entries[i].transformed_source.clone()
+        let file_seed = ((seed % 4294967291u64) + (i % 4294967291u64)) % 4294967291u64
+        let string_key = if randomize_string_keys {
+            std.sys.Random.bytes(32u64)?
+        } else {
+            reproducible_string_key(file_seed)
+        }
+        let result = obfuscate_with_config_and_string_key(
+            source,
+            file_seed,
+            preserve,
+            project_config,
+            string_key.view_of(),
+        )?
+        entries[i].is_source = true
+        entries[i].transformed_source = result.text.clone()
+        report.source_files += 1
+        report.source_bytes += source.len()
+        report.generated_bytes += result.text.len()
+        for line in result.mapping.lines() {
+            if line.starts_with("fibrin") || line.starts_with("#") { continue }
+            report.mapping.push("${relative_path}\t${line}\n")
+        }
+        report.renamed += result.renamed
+        report.strings += result.strings
+        report.numbers += result.numbers
+        report.booleans += result.boolean_expressions
+        report.comparisons += result.comparison_expressions
+        report.data_flow_operands += result.data_flow_operands
+        report.data_flow_dependencies += result.data_flow_dependencies
+        report.encoded_locals += result.encoded_locals
+        report.encoded_xor_expressions += result.encoded_xor_expressions
+        report.encoded_tables += result.encoded_tables
+        report.indirect_calls += result.indirect_calls
+        report.integrity_checks += result.integrity_checks
+        report.virtualization_eligible += result.virtualization_eligible
+        report.virtualized += result.virtualized
+        report.virtualization_skipped += result.virtualization_skipped
+        report.opaque_predicates += result.opaque_predicates
+        report.anti_debug_checks += result.anti_debug_checks
+        if result.virtualization_report != "" {
+            report.virtualization_report.push("${relative_path}:\n${result.virtualization_report}")
+        }
+        report.conditionals += result.control_flow
+        report.loops += result.loops_restructured
+        report.flattened += result.flattened_functions
+        report.expression_flattened += result.expression_flattened_functions
+        report.statement_flattened += result.statement_flattened_functions
+        report.skipped_cfg += result.cfg_skipped
+        for reason in result.cfg_skip_reasons {
+            report.skip_reasons.push("${relative_path}: ${reason}")
+        }
+    }
+    // In project mode, emit one VM after all source transformations complete.
+    if config.virtualize && project_entry_indices.len() > 0u64 {
+        let transformed_project_sources: Vec<str> = []
+        for entry_index in project_entry_indices {
+            transformed_project_sources.push(entries[entry_index].transformed_source.clone())
+        }
+        let project_vm = project_virtualize_sources(
+            transformed_project_sources.view_of(),
+            seed,
+            config.name_strategy,
+            config.name_character_set,
+        )?
+        for source_index in 0..project_entry_indices.len() {
+            entries[project_entry_indices[source_index]].transformed_source =
+                project_vm.sources[source_index].clone()
+        }
+        report.virtualization_eligible += project_vm.eligible
+        report.virtualized += project_vm.virtualized
+        report.virtualization_skipped += project_vm.skipped
+        if project_vm.report != "" {
+            report.virtualization_report.push("whole-project VM image:\n")
+            report.virtualization_report.push(project_vm.report)
+        }
+    }
+
+    // A constant used only by a function that was virtualized may become
+    // dead after its value has been embedded in bytecode. Resolve liveness
+    // across the whole transformed project before removing private constants.
+    let final_sources: Vec<str> = []
+    let final_source_entries: Vec<u64> = []
+    for i in 0..entries.len() {
+        if entries[i].is_source {
+            final_sources.push(entries[i].transformed_source.clone())
+            final_source_entries.push(i)
+        }
+    }
+    if final_sources.len() > 0u64 {
+        let cleaned_sources = eliminate_project_dead_private_constants(final_sources)?
+        for i in 0..final_source_entries.len() {
+            let compacted = if config.minify {
+                fibrin.modules.source.compact_source(cleaned_sources[i])?
+            } else {
+                cleaned_sources[i].clone()
+            }
+            let cleaned = validate_generated_source(compacted)?
+            entries[final_source_entries[i]].transformed_source = cleaned
+        }
+        report.generated_bytes = 0u64
+        for i in 0..final_source_entries.len() {
+            report.generated_bytes += entries[final_source_entries[i]].transformed_source.len()
+        }
+    }
+    if report.source_files == 0 {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: 0,
+            message: "project contains no transformable Blood source files",
+        }
+    }
+    if dry_run { return report }
+    if std.sys.Fs.exists(output_root)? {
+        fail std.sys.io(std.sys.IoKind.Exists, output_root)
+    }
+    let staging = "${output_root}.fibrin-stage"
+    if std.sys.Fs.exists(staging)? {
+        fail std.sys.io(std.sys.IoKind.Exists, staging)
+    }
+    std.sys.Fs.make_dir_all(staging)?
+    for entry in entries {
+        let source_path = std.path.join(root, entry.relative_path)
+        let destination = std.path.join(staging, entry.relative_path)
+        if entry.kind is .Dir {
+            std.sys.Fs.make_dir_all(destination)?
+        } else if entry.kind is .Symlink {
+            let link_target = std.sys.Fs.read_link(source_path)?
+            std.sys.Fs.symlink(link_target, destination)?
+        } else if entry.kind is .File {
+            if entry.is_source {
+                std.sys.Fs.write_atomic(destination, entry.transformed_source)?
+            } else if config.anti_debug && entry.relative_path == "package.blood" {
+                std.sys.Fs.write_atomic(destination, entry.transformed_source)?
+            } else {
+                let _ = std.sys.Fs.copy_file_with(
+                    source_path,
+                    destination,
+                    std.sys.CopyOptions {},
+                )?
+            }
+        } else {
+            fail std.sys.io(std.sys.IoKind.Invalid, source_path)
+        }
+    }
+    std.sys.Fs.rename(staging, output_root)?
+    report
+}

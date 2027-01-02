@@ -1,0 +1,444 @@
+namespace fibrin
+
+priv fn semantic_function_reference_is_unmodeled_call(
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+    node_id: u64,
+) -> bool {
+    if !(symbol.kind is .Function) || node_id >= ast.nodes.len() { return false }
+    let node = ast.nodes[node_id]
+    if !(node.kind is .Name) || node.name != symbol.name ||
+        ast_namespace_at(ast, node.span.lo) != ast_namespace_at(ast, symbol.span.lo)
+    { return false }
+    let declarations: u64 = 0u64
+    for candidate in model.symbols {
+        if candidate.kind is .Function && candidate.name == symbol.name &&
+            ast_namespace_at(ast, candidate.span.lo) == ast_namespace_at(ast, symbol.span.lo)
+        { declarations += 1u64 }
+    }
+    if declarations != 1u64 { return false }
+    for reference in model.references {
+        if reference.node == node_id { return reference.symbol == symbol.id }
+    }
+    let current = node_id
+    let parent_id = ast.nodes[current].parent
+    while parent_id < ast.nodes.len() && ast.nodes[parent_id].kind is .Tuple &&
+        ast.nodes[parent_id].children.len() == 1u64 &&
+        ast.nodes[parent_id].children[0] == current
+    {
+        current = parent_id
+        parent_id = ast.nodes[current].parent
+    }
+    if parent_id != std.u64.MAX && parent_id < ast.nodes.len() {
+        let parent = ast.nodes[parent_id]
+        if parent.kind is .Call && parent.children.len() > 0u64 && parent.children[0] == current {
+            return true
+        }
+    }
+    let token_index = ast_token_index(ast, node.span)
+    if token_index is .None { return false }
+    let next_index = token_index.unwrap_or(0u64) + 1u64
+    next_index < ast.tokens.len() && is_punct(ast.source, ast.tokens[next_index], "(")
+}
+
+priv fn semantic_function_call_token_matches(
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+    token_index: u64,
+) -> bool {
+    if !(symbol.kind is .Function) || token_index >= ast.tokens.len() { return false }
+    let token = ast.tokens[token_index]
+    if !(token.kind is .Word) || token_text(ast.source, token) != symbol.name ||
+        token.lo == symbol.span.lo && token.hi == symbol.span.hi ||
+        ast_namespace_at(ast, token.lo) != ast_namespace_at(ast, symbol.span.lo) ||
+        token_index + 1u64 >= ast.tokens.len() ||
+        !is_punct(ast.source, ast.tokens[token_index + 1u64], "(")
+    { return false }
+    if token_index > 0u64 && is_punct(ast.source, ast.tokens[token_index - 1u64], ".") {
+        return false
+    }
+    let declarations: u64 = 0u64
+    for candidate in model.symbols {
+        if candidate.kind is .Function && candidate.name == symbol.name &&
+            ast_namespace_at(ast, candidate.span.lo) == ast_namespace_at(ast, symbol.span.lo)
+        { declarations += 1u64 }
+    }
+    if declarations != 1u64 { return false }
+    for reference in model.references {
+        if reference.span.lo == token.lo && reference.span.hi == token.hi {
+            return false
+        }
+    }
+    true
+}
+
+priv fn semantic_function_has_reference(
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+) -> bool {
+    if semantic_symbol_has_reference(model, symbol.id) { return true }
+    if !(symbol.kind is .Function) { return false }
+    for token_index in 0..ast.tokens.len() {
+        if semantic_function_call_token_matches(ast, model, symbol, token_index) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn semantic_generic_type_token_is_reference(
+    ast: Ast,
+    function: u64,
+    token_index: u64,
+    name: str,
+) -> bool {
+    let token = ast.tokens[token_index]
+    if !(token.kind is .Word) || token_text(ast.source, token) != name ||
+        semantic_type_token_is_qualified(ast, token_index)
+    { return false }
+    for node_id in 0..ast.nodes.len() {
+        let node = ast.nodes[node_id]
+        if !(node.kind is .Type) || ast_enclosing_function(ast, node_id) != function ||
+            token.lo < node.span.lo || token.hi > node.span.hi
+        { continue }
+        return true
+    }
+    false
+}
+
+priv fn semantic_token_is_namespace_component(ast: Ast, token: Token) -> bool {
+    for node in ast.nodes {
+        if node.kind is .Namespace && token.lo >= node.span.lo && token.hi <= node.span.hi {
+            return true
+        }
+    }
+    false
+}
+
+priv fn semantic_token_is_member_component(ast: Ast, token: Token) -> bool {
+    for token_index in 1u64..ast.tokens.len() {
+        let current = ast.tokens[token_index]
+        if current.lo == token.lo && current.hi == token.hi {
+            return is_punct(ast.source, ast.tokens[token_index - 1u64], ".")
+        }
+    }
+    false
+}
+
+priv fn semantic_symbol_is_safe_to_rename(
+    source: str,
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+) -> bool {
+    let local_symbol = symbol.kind is .Local || symbol.kind is .Parameter ||
+        symbol.kind is .Pattern || symbol.kind is .Generic
+    let function = ast_enclosing_function(ast, symbol.declaration)
+    let lo: u64 = 0
+    let hi = source.len()
+    if function != std.u64.MAX {
+        if symbol.kind is .Parameter && !(ast.nodes[function].visibility is .Private) {
+            return false
+        }
+        lo = ast.nodes[function].span.lo
+        hi = ast.nodes[function].span.hi
+    } else if symbol.kind is .Field || symbol.kind is .Variant {
+        let owner = ast.nodes[symbol.declaration].parent
+        if owner == std.u64.MAX || owner >= ast.nodes.len() ||
+            !(ast.nodes[owner].visibility is .Private) ||
+            (symbol.kind is .Field && !(ast.nodes[owner].kind is .Struct)) ||
+            (symbol.kind is .Variant && !(ast.nodes[owner].kind is .Enum))
+        { return false }
+    } else if (symbol.kind is .Function || symbol.kind is .Type ||
+        symbol.kind is .Constant) && symbol.visibility is .Private {
+    } else {
+        return false
+    }
+    let symbol_namespace = ast_namespace_at(ast, symbol.span.lo)
+    let namespace_scoped_symbol = symbol.kind is .Function || symbol.kind is .Type ||
+        symbol.kind is .Constant || symbol.kind is .Field || symbol.kind is .Variant
+    for token_index in 0..ast.tokens.len() {
+        let token = ast.tokens[token_index]
+        if token.lo < lo || token.hi > hi || !(token.kind is .Word) ||
+            token_text(source, token) != symbol.name
+        { continue }
+        if semantic_token_is_namespace_component(ast, token) ||
+            (local_symbol && semantic_token_is_member_component(ast, token))
+        { continue }
+        if namespace_scoped_symbol && ast_namespace_at(ast, token.lo) != symbol_namespace {
+            continue
+        }
+        if semantic_token_is_modeled(ast, model, token) { continue }
+        if symbol.kind is .Generic && function != std.u64.MAX &&
+            semantic_generic_type_token_is_reference(ast, function, token_index, symbol.name)
+        { continue }
+        let is_unmodeled_call = false
+        if symbol.kind is .Function {
+            for node_id in 0..ast.nodes.len() {
+                let node = ast.nodes[node_id]
+                if node.span.lo == token.lo && node.span.hi == token.hi &&
+                    semantic_function_reference_is_unmodeled_call(ast, model, symbol, node_id)
+                {
+                    is_unmodeled_call = true
+                    break
+                }
+            }
+        }
+        if !is_unmodeled_call { return false }
+    }
+    if function != std.u64.MAX {
+        for token in ast.tokens {
+            if token.kind is .String && token.interpolated &&
+                token.lo >= lo && token.hi <= hi
+            {
+                for node_id in 0..ast.nodes.len() {
+                    let embedded = ast.nodes[node_id]
+                    if embedded.span.lo < token.lo || embedded.span.hi > token.hi { continue }
+                    if embedded.kind is .Name && embedded.name == symbol.name &&
+                        !semantic_node_has_reference(model, node_id)
+                    { return false }
+                    if embedded.kind is .Opaque &&
+                        source[embedded.span.lo..embedded.span.hi].contains(symbol.name)
+                    { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn ast_namespace_at(ast: Ast, at: u64) -> str {
+    let current: str = ""
+    for child in ast.nodes[ast.root].children {
+        let node = ast.nodes[child]
+        if node.span.lo > at { break }
+        if node.kind is .Namespace { current = node.name.clone() }
+    }
+    current
+}
+
+priv fn ast_namespace_insert_at(ast: Ast, wanted: str) -> u64 {
+    let current: str = ""
+    for child in ast.nodes[ast.root].children {
+        let node = ast.nodes[child]
+        if node.kind is .Namespace {
+            if current == wanted { return node.span.lo }
+            current = node.name.clone()
+        }
+    }
+    ast.source.len()
+}
+
+priv fn ast_function_key(ast: Ast, function: u64) -> str {
+    let r#namespace = ast_namespace_at(ast, ast.nodes[function].span.lo)
+    if r#namespace == "" { return ast.nodes[function].name.clone() }
+    "${r#namespace}::${ast.nodes[function].name}"
+}
+
+priv fn transform_is_protected_function(ast: Ast, function: u64, protected: [str]) -> bool {
+    let key = ast_function_key(ast, function)
+    for item in protected {
+        if item == key { return true }
+    }
+    false
+}
+
+// Preserve functions that have passed the exact VM preflight while source-level
+// CFG/branch rewrites run on the rest of the program. This avoids sacrificing
+// either source CFG obfuscation or VM coverage merely to protect the VM input.
+priv fn vm_protected_function_keys(
+    ast: Ast,
+    seed: u64,
+) -> Vec<str> {
+    let model = analyze_ast(ast)
+    let protected: Vec<str> = []
+    for function in 0..ast.nodes.len() {
+        if !(ast.nodes[function].kind is .Function) { continue }
+        if vm_eligibility_reason(ast, model, function) != ""
+        { continue }
+        let body = vm_function_body(ast, function)
+        if body == std.u64.MAX { continue }
+        let program = vm_prepare_program(ast, model, function, body)
+        let runtime_seed = vm_namespace_encoding_seed(seed, "fibrin.program")
+        let layout_seed = vm_function_encoding_seed(
+            runtime_seed,
+            ast.nodes[function].span.lo,
+            ast.nodes[function].span.hi,
+        )
+        let layout_reason = vm_reorder_program_blocks(mut program, layout_seed)
+        if layout_reason != "" || program.reason != "" { continue }
+        let verification_reason = vm_verify_program(program, vm_parameter_count(ast, function))
+        if verification_reason != "" { continue }
+        if !vm_program_encoding_round_trips(program, runtime_seed) { continue }
+        protected.push(ast_function_key(ast, function))
+    }
+    protected
+}
+
+priv fn ast_name_is_call_target(ast: Ast, node_id: u64) -> bool {
+    let parent = ast.nodes[node_id].parent
+    if parent >= ast.nodes.len() { return false }
+    let call = ast.nodes[parent]
+    call.kind is .Call && call.children.len() > 0 && call.children[0] == node_id
+}
+
+priv fn transform_function_contains_word(ast: Ast, function: u64, wanted: str) -> bool {
+    if function >= ast.nodes.len() { return false }
+    let span = ast.nodes[function].span
+    for token in ast.tokens {
+        if token.lo >= span.lo && token.hi <= span.hi &&
+            is_word(ast.source, token, wanted)
+        { return true }
+    }
+    false
+}
+
+priv fn transform_private_dispatch_signature(ast: Ast, function: u64) -> str {
+    if function >= ast.nodes.len() || !(ast.nodes[function].kind is .Function) {
+        return ""
+    }
+    let signature = "fn("
+    let has_parameter: bool = false
+    let return_type: str = ""
+    for child in ast.nodes[function].children {
+        let node = ast.nodes[child]
+        if node.kind is .Parameter {
+            let parameter_type = for type_id in node.children {
+                if ast.nodes[type_id].kind is .Type {
+                    break ast.nodes[type_id].name
+                }
+            } else { "" }
+            if parameter_type == "" || parameter_type.contains("->") ||
+                parameter_type.contains("[") || parameter_type.starts_with("view ")
+            { return "" }
+            if node.children.len() != 1u64 { return "" }
+            if parameter_type != "bool" && parameter_type != "u8" &&
+                parameter_type != "u16" && parameter_type != "u32" &&
+                parameter_type != "u64" && parameter_type != "i8" &&
+                parameter_type != "i16" && parameter_type != "i32" &&
+                parameter_type != "i64"
+            { return "" }
+            if has_parameter { signature.push(", ") }
+            signature.push(parameter_type)
+            has_parameter = true
+        } else if node.kind is .Type {
+            if return_type != "" || node.name.contains("->") ||
+                node.name.contains("[") || node.name.starts_with("view ")
+            { return "" }
+            if node.name != "bool" && node.name != "u8" &&
+                node.name != "u16" && node.name != "u32" &&
+                node.name != "u64" && node.name != "i8" &&
+                node.name != "i16" && node.name != "i32" &&
+                node.name != "i64" && node.name != "str" &&
+                node.name != "()"
+            { return "" }
+            return_type = node.name.clone()
+        }
+    }
+    if return_type == "" { return "" }
+    signature.push(") -> ")
+    signature.push(return_type)
+    signature
+}
+
+priv fn transform_has_u64_first_parameter(ast: Ast, function: u64) -> bool {
+    if function >= ast.nodes.len() { return false }
+    for child in ast.nodes[function].children {
+        if !(ast.nodes[child].kind is .Parameter) { continue }
+        for type_id in ast.nodes[child].children {
+            if ast.nodes[type_id].kind is .Type {
+                return ast.nodes[type_id].name == "u64"
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn transform_function_parameter_count(ast: Ast, function: u64) -> u64 {
+    if function >= ast.nodes.len() { return std.u64.MAX }
+    let count: u64 = 0u64
+    for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Parameter { count += 1u64 }
+    }
+    count
+}
+
+priv fn transform_function_is_indirect_target(ast: Ast, function: u64) -> bool {
+    if function >= ast.nodes.len() { return false }
+    let node = ast.nodes[function]
+    if !(node.kind is .Function) || !(node.visibility is .Private) ||
+        node.parent != ast.root || node.name.contains(".") ||
+        transform_function_contains_word(ast, function, "comptime")
+    { return false }
+    let body_start = std.u64.MAX
+    for child in node.children {
+        let kind = ast.nodes[child].kind
+        if kind is .Attribute || kind is .GenericParameter { return false }
+        if kind is .Parameter && ast.nodes[child].parameter_mode != "" { return false }
+        if kind is .Block && body_start == std.u64.MAX {
+            body_start = ast.nodes[child].span.lo
+        }
+    }
+    if body_start == std.u64.MAX { return false }
+    if transform_private_dispatch_signature(ast, function) == "" { return false }
+    for token in ast.tokens {
+        if token.lo < node.span.lo || token.hi >= body_start { continue }
+        if is_word(ast.source, token, "needs") || is_word(ast.source, token, "fails") ||
+            is_word(ast.source, token, "ensures") || is_word(ast.source, token, "requires") ||
+            is_word(ast.source, token, "where")
+        { return false }
+    }
+    let key = ast_function_key(ast, function)
+    for other in 0..ast.nodes.len() {
+        if other == function || !(ast.nodes[other].kind is .Function) { continue }
+        if ast_function_key(ast, other) == key { return false }
+    }
+    true
+}
+
+priv fn transform_function_plan_index(
+    plans: [FunctionTransformPlan],
+    function: u64,
+) -> u64 {
+    for index in 0..plans.len() {
+        if plans[index].function == function { return index }
+    }
+    std.u64.MAX
+}
+
+priv fn plan_function_transformations(
+    ast: Ast,
+    seed: u64,
+    config: TransformConfig,
+) -> Vec<FunctionTransformPlan> {
+    let protected_vm = if config.virtualize || config.defer_virtualization {
+        vm_protected_function_keys(ast, seed)
+    } else { [] }
+    let plans: Vec<FunctionTransformPlan> = []
+    for function in 0..ast.nodes.len() {
+        if !(ast.nodes[function].kind is .Function) { continue }
+        let vm_protected = transform_is_protected_function(ast, function, protected_vm.view_of())
+        let eligible_as_target = config.private_call_indirection &&
+            transform_function_is_indirect_target(ast, function)
+        plans.push(FunctionTransformPlan {
+            function,
+            vm_protected,
+            indirect_call_sites: config.private_call_indirection && !vm_protected &&
+                !transform_function_contains_word(ast, function, "comptime"),
+            indirect_call_target: eligible_as_target,
+        })
+    }
+    plans
+}
+
+priv fn function_plan_vm_keys(ast: Ast, plans: [FunctionTransformPlan]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for plan in plans {
+        if plan.vm_protected { keys.push(ast_function_key(ast, plan.function)) }
+    }
+    keys
+}

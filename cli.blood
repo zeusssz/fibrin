@@ -1,1119 +1,240 @@
 namespace fibrin
 
-priv struct ProjectEntry {
-    priv relative_path: str
-    priv kind: std.sys.FileKind
-    priv is_source: bool
-    priv transformed_source: str
-}
-
-priv struct ProjectReport {
-    priv source_files: u64
-    priv source_bytes: u64
-    priv generated_bytes: u64
-    priv mapping: str
-    priv renamed: u64
-    priv strings: u64
-    priv numbers: u64
-    priv booleans: u64
-    priv comparisons: u64
-    priv data_flow_operands: u64
-    priv data_flow_dependencies: u64
-    priv encoded_locals: u64
-    priv encoded_xor_expressions: u64
-    priv encoded_tables: u64
-    priv indirect_calls: u64
-    priv integrity_checks: u64
-    priv virtualization_eligible: u64
-    priv virtualized: u64
-    priv virtualization_skipped: u64
-    priv virtualization_report: str
-    priv opaque_predicates: u64
-    priv anti_debug_checks: u64
-    priv conditionals: u64
-    priv loops: u64
-    priv flattened: u64
-    priv expression_flattened: u64
-    priv statement_flattened: u64
-    priv skipped_cfg: u64
-    priv skip_reasons: Vec<str>
-}
-
-priv struct ProjectVmResult {
-    priv sources: Vec<str>
-    priv eligible: u64
-    priv virtualized: u64
-    priv skipped: u64
-    priv report: str
-}
-
-priv fn help() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let text = ""
-    text.push("fibrin 0.1.0 (Blood 0.0.23)\n")
-    text.push("Usage:\n")
-    text.push("  fibrin obfuscate <input.blood|project-dir> -o <output.blood|output-dir> [--preset safe|balanced|aggressive|hardened] [--names compact|opaque|mixed|contextual] [--name-charset letters|alphanumeric] [--mapping FILE] [--recursive] [--seed N] [--preserve NAME] [--data-flow|--no-data-flow] [--data-encoding|--no-data-encoding] [--indirect-calls|--no-indirect-calls] [--virtualize|--no-virtualize] [--minify|--no-minify] [--opaque|--no-opaque] [--anti-debug] [--no-rename] [--no-strings] [--no-numbers] [--no-expressions] [--no-booleans] [--no-comparisons] [--no-control-flow] [--flatten] [--dry-run] [--overwrite] [--report]\n")
-    text.push("  fibrin ast <input.blood> [--tree] [--symbols]\n")
-    text.push("  fibrin inspect <input.blood>\n")
-    text.push("  fibrin verify <input.blood>\n")
-    text.push("  fibrin version\n")
-    text.push("  fibrin help\n\n")
-    text.push("Passes: semantic names; AES-256-GCM protected strings; numeric, local, and private integer-table encoding; data-flow and control-flow restructuring; multi-target private-call dispatch; token-preserving minification; modular-exponent opaque predicates; program-wide VM virtualization.\n")
-    text.push("String ciphertext is authenticated before plaintext is released. The key is embedded in output source and can be extracted by a source analyst. Explicit --seed builds are reproducible, not secret; builds without --seed use an independent OS-random key per source file. Optional --anti-debug adds a Linux /proc/self/status TracerPid check to main, adds std.sys.Fs to main's needs contract, and fails open when procfs is unavailable.\n")
-    text.push("`ast` prints the parsed AST; `--symbols` adds declaration identities and resolved references.\n")
-    text.push("Recursive project output preserves the package manifest, directory layout, non-source files, and symlinks. Cross-file private-symbol renaming is conservative.\n")
-    text.push("VM virtualization lifts eligible public and private functions into one bytecode image, one entry table, and one shared runtime. Project builds run source transformations first; VM-eligible bodies are protected individually while native fallbacks still receive CFG and opaque-predicate passes. Recursive functions remain native until VM CALL/RET frames are implemented. Unsupported effects and language constructs remain native and receive explicit skip reasons.\n")
-    text.push("`verify` invokes `blood check`; it does not claim behavioral equivalence.\n")
-    text.push("Without --seed, each build uses independent OS randomness for layout and string keys; the reported layout seed alone cannot reproduce that output. Pass --seed N for deterministic output, including string protection.\n")
-    std.sys.Stdio.write_out(text)?
-    0
-}
-
-priv fn ast_file(path: str, tree: bool, symbols: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed }
-{
-    let source = std.sys.Fs.read_text(path)?
-    let ast = try { parse_ast(source)? } catch {
-        FrontendError { at, message, .. } => {
-            std.sys.Stdio.eprintln("cannot parse input at byte ${at}: ${message}")
-            return 1
-        }
-    }
-    if symbols {
-        std.sys.Stdio.write_out(semantic_dump(analyze_ast(ast)))?
-    } else {
-        std.sys.Stdio.write_out(ast_dump(ast, tree))?
-    }
-    0
-}
-
-priv fn report(
-    source: str,
-    seed: u64,
-    preserve: [str],
-    config: TransformConfig,
-) -> Obfuscation fails { FrontendError } {
-    if config.rename && config.strings && config.numbers && config.control_flow &&
-        config.expressions && config.booleans && config.comparisons &&
-        !config.flatten && !config.aggressive && config.private_functions &&
-        !config.data_flow &&
-        !config.virtualize && !config.minify && !config.opaque_predicates &&
-        !config.anti_debug &&
-        config.name_strategy is .Mixed &&
-        config.name_character_set is .Alphanumeric
-    {
-        return obfuscate(source, seed, preserve)?
-    }
-    obfuscate_with_config(source, seed, preserve, config)?
-}
-
-priv fn inspect_file(path: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed }
-{
-    let source = std.sys.Fs.read_text(path)?
-    let result = try {
-        report(
-            source,
-            0,
-            [],
-            TransformConfig { rename: true, strings: true, numbers: true, control_flow: true },
-        )?
-    } catch {
-        FrontendError { at, message, .. } => {
-            std.sys.Stdio.eprintln("error at byte ${at}: ${message}")
-            return 1
-        }
-    }
-    std.sys.Stdio.write_out("Found ${result.functions} function bodies; renamed bindings: ${result.renamed}; strings transformed: ${result.strings} (${result.string_bytes} bytes); numeric literals transformed: ${result.numbers} (${result.number_expressions} expression forms); boolean expressions transformed: ${result.boolean_expressions}; comparisons transformed: ${result.comparison_expressions}; conditionals restructured: ${result.control_flow}; expression CFGs flattened: ${result.expression_flattened_functions}; statement CFGs flattened: ${result.statement_flattened_functions}; CFG functions skipped: ${result.cfg_skipped}; preserved bindings: ${result.skipped}.\n")?
-    0
-}
-
-priv fn verify_file(path: str) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Process }
-    fails { std.sys.IoError }
-{
-    let compiler = std.sys.Env.var_non_empty("fibrin_COMPILER") ?? "blood"
-    let command = std.sys.command(compiler)
-    std.sys.arg(mut command, "check")
-    std.sys.arg(mut command, path)
-    let output = std.sys.Process.run_status(command)?
-    if output.status == (std.sys.Exit.Code { code: 0u8 }) {
-        std.sys.Stdio.write_out("Blood compiler check passed for `${path}`.\n")?
-        return 0
-    }
-    if output.stdout.len > 0 { std.sys.Stdio.write_out(output.stdout)? }
-    if output.stderr.len > 0 { std.sys.Stdio.eprintln(output.stderr) }
-    std.sys.Stdio.eprintln("Blood compiler check failed for `${path}`.")
-    1
-}
-
-priv fn project_is_ignored_directory(name: str) -> bool {
-    name == ".git" || name == "target" || name == ".blood"
-}
-
-priv fn project_is_blood_source(relative_path: str) -> bool {
-    if !relative_path.ends_with(".blood") { return false }
-    let leaf_start: u64 = 0
-    for i in 0..relative_path.len() {
-        if relative_path.byte(i) == '/' || relative_path.byte(i) == '\\' {
-            leaf_start = i + 1
-        }
-    }
-    relative_path[leaf_start..] != "package.blood"
-}
-
-priv fn project_collect(
-    root: str,
-    relative_dir: str,
-    mut entries: Vec<ProjectEntry>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let directory = if relative_dir == "" {
-        root.clone()
-    } else {
-        std.path.join(root, relative_dir)
-    }
-    for entry in std.sys.Fs.list(directory)? {
-        if entry.kind is .Dir && project_is_ignored_directory(entry.name) { continue }
-        let relative_path = if relative_dir == "" {
-            entry.name.clone()
-        } else {
-            std.path.join(relative_dir, entry.name)
-        }
-        entries.push(ProjectEntry {
-            relative_path: relative_path.clone(),
-            kind: entry.kind,
-            is_source: false,
-            transformed_source: "",
-        })
-        if entry.kind is .Dir {
-            project_collect(root, relative_path, mut entries)?
-        }
-    }
-}
-
-priv fn project_find_text(source: str, wanted: str, start: u64) -> u64 {
-    if wanted.len() == 0u64 || start > source.len() ||
-        wanted.len() > source.len() - start
-    { return std.u64.MAX }
-    let last = source.len() - wanted.len()
-    for at in start..last + 1u64 {
-        if source[at..at + wanted.len()] == wanted { return at }
-    }
-    std.u64.MAX
-}
-
-priv fn project_manifest_enable_fs(source: str) -> str fails { FrontendError } {
-    let output = source.clone()
-    for field in ["caps:", "test_caps:"] {
-        let field_at = project_find_text(output, field, 0u64)
-        if field_at == std.u64.MAX {
-            if field != "caps:" { continue }
-            let closing = for at in 0..output.len() {
-                if output.byte(at) == 125u8 { break at }
-            } else { std.u64.MAX }
-            if closing == std.u64.MAX {
-                fail FrontendError {
-                    kind: .Unsupported,
-                    at: 0u64,
-                    message: "cannot add std.sys.Fs to an invalid package manifest",
-                }
-            }
-            let updated = ""
-            updated.push(output[0..closing])
-            updated.push("    caps: [.Fs]\n")
-            updated.push(output[closing..])
-            output = updated
-            continue
-        }
-        let opening = for at in field_at + field.len()..output.len() {
-            if output.byte(at) == 91u8 { break at }
-        } else { std.u64.MAX }
-        let closing = if opening == std.u64.MAX {
-            std.u64.MAX
-        } else {
-            project_find_text(output, "]", opening + 1u64)
-        }
-        if opening == std.u64.MAX || closing == std.u64.MAX {
-            fail FrontendError {
-                kind: .Unsupported,
-                at: field_at,
-                message: "cannot add std.sys.Fs to an invalid package capability list",
-            }
-        }
-        let contents = output[opening + 1u64..closing]
-        if contents.contains(".Fs") { continue }
-        let addition = if contents.trim() == "" { ".Fs" } else { ", .Fs" }
-        let updated = ""
-        updated.push(output[0..closing])
-        updated.push(addition)
-        updated.push(output[closing..])
-        output = updated
-    }
-    output
-}
-
-priv fn project_virtualize_sources(
-    source_files: [str],
-    seed: u64,
-    strategy: NameStrategy,
-    character_set: NameCharacterSet,
-) -> ProjectVmResult fails { FrontendError } {
-    if source_files.len() == 0u64 {
-        return ProjectVmResult {
-            sources: [],
-            eligible: 0u64,
-            virtualized: 0u64,
-            skipped: 0u64,
-            report: "",
-        }
-    }
-
-    let combined: str = ""
-    let boundary_markers: Vec<str> = []
-    for source_index in 0..source_files.len() {
-        if source_index > 0u64 {
-            let marker_serial: u64 = 0u64
-            let marker = loop {
-                let candidate = "//__FIBRIN_PROJECT_BOUNDARY_${seed}_${source_index}_${marker_serial}__\n"
-                let collision = for source in source_files {
-                    if source.contains(candidate) { break true }
-                } else { false }
-                if !collision { break candidate }
-                marker_serial += 1u64
-            }
-            boundary_markers.push(marker.clone())
-            if !combined.ends_with("\n") { combined.push("\n") }
-            combined.push(marker)
-        }
-        combined.push(source_files[source_index])
-        if !combined.ends_with("\n") { combined.push("\n") }
-    }
-
-    let combined_ast = parse_ast(combined.clone())?
-    let combined_names = name_allocator(combined_ast, seed, strategy, character_set)
-    let (
-        project_vm_source,
-        eligible,
-        virtualized,
-        skipped,
-        report,
-    ) = transform_virtualization(combined, seed, mut combined_names)?
-
-    let output_sources: Vec<str> = []
-    let split_cursor: u64 = 0u64
-    for boundary_index in 0..boundary_markers.len() {
-        let marker = boundary_markers[boundary_index]
-        let marker_at = project_find_text(project_vm_source, marker, split_cursor)
-        if marker_at == std.u64.MAX {
-            fail FrontendError {
-                kind: .Unsupported,
-                at: split_cursor,
-                message: "project VM source boundary was lost during transformation",
-            }
-        }
-        output_sources.push(project_vm_source[split_cursor..marker_at].clone())
-        split_cursor = marker_at + marker.len()
-    }
-    output_sources.push(project_vm_source[split_cursor..project_vm_source.len()].clone())
-
-    ProjectVmResult {
-        sources: output_sources,
-        eligible,
-        virtualized,
-        skipped,
-        report,
-    }
-}
-
-test "project VM combines source files into one shared image" {
-    let first = "namespace project_shared\npriv fn helper(value: u64) -> u64 { value + 3u64 }"
-    let second = "namespace project_shared\npub fn entry(value: u64) -> u64 { helper(value) }"
-    let sources: Vec<str> = [first, second]
-    let result = project_virtualize_sources(
-        sources.view_of(),
-        7319u64,
-        .Mixed,
-        .Alphanumeric,
-    )?
-    assert result.sources.len() == 2u64
-    assert result.eligible == 2u64
-    assert result.virtualized == 2u64
-    assert result.skipped == 0u64
-    assert result.report.contains("1 resolved direct calls")
-    assert result.report.contains("assigned program VM entry 0")
-    assert result.report.contains("assigned program VM entry 1")
-    assert result.report.contains("shared program VM image: 2 function entries")
-    assert result.sources[1].contains("pub const ")
-    assert !result.sources[0].contains("pub const ")
-    let combined_output = "${result.sources[0]}\n${result.sources[1]}"
-    let _ = parse_ast(combined_output)?
-}
-
-priv fn project_transform(
-    input: str,
-    output: str,
-    seed: u64,
-    randomize_string_keys: bool,
-    preserve: [str],
-    config: TransformConfig,
-    dry_run: bool,
-) -> ProjectReport
-    needs { std.sys.Fs, std.sys.Random }
-    fails { std.sys.IoError, std.Malformed, std.os.Errno, FrontendError }
-{
-    let project_config = TransformConfig {
-        rename: config.rename,
-        strings: config.strings,
-        numbers: config.numbers,
-        expressions: config.expressions,
-        // Per-file preflight protects VM candidates; native fallback functions
-        // still receive the requested source-level control-flow transformations.
-        control_flow: config.control_flow,
-        booleans: config.booleans,
-        comparisons: config.comparisons,
-        data_flow: config.data_flow,
-        data_encoding: config.data_encoding,
-        private_call_indirection: config.private_call_indirection,
-        // A project has one VM emission point after every source file has
-        // completed source-level rewriting. Do not emit per-file interpreters.
-        virtualize: false,
-        defer_virtualization: config.virtualize,
-        flatten: config.flatten,
-        aggressive: config.aggressive,
-        private_functions: false,
-        name_strategy: config.name_strategy,
-        name_character_set: config.name_character_set,
-        minify: false,
-        opaque_predicates: config.opaque_predicates,
-        anti_debug: config.anti_debug,
-    }
-    let root = std.sys.Fs.resolve(input)?
-    let output_root = std.sys.Fs.resolve(output)?
-    let root_prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
-    if output_root == root || output_root.starts_with(root_prefix) {
-        fail FrontendError {
-            kind: .Unsupported,
-            at: 0,
-            message: "project output must be outside the input project",
-        }
-    }
-    let entries: Vec<ProjectEntry> = []
-    project_collect(root, "", mut entries)?
-    entries.sort_by { left, right => left.relative_path.cmp(right.relative_path) }
-    let manifest_found = for entry in entries {
-        if entry.kind is .File && entry.relative_path == "package.blood" { break true }
-    } else { false }
-    if !manifest_found {
-        fail FrontendError {
-            kind: .Unsupported,
-            at: 0,
-            message: "project input must contain a package.blood manifest",
-        }
-    }
-    if config.anti_debug {
-        for index in 0..entries.len() {
-            if entries[index].relative_path != "package.blood" { continue }
-            let manifest_path = std.path.join(root, "package.blood")
-            let manifest = std.sys.Fs.read_text(manifest_path)?
-            entries[index].transformed_source = project_manifest_enable_fs(manifest)?
-        }
-    }
-
-    let report = ProjectReport {
-        source_files: 0,
-        source_bytes: 0,
-        generated_bytes: 0,
-        mapping: "fibrin project symbol mapping v1\n# path\tsymbol_id\tkind\toriginal\tobfuscated\tdeclaration_byte\n",
-        renamed: 0,
-        strings: 0,
-        numbers: 0,
-        booleans: 0,
-        comparisons: 0,
-        data_flow_operands: 0,
-        data_flow_dependencies: 0,
-        encoded_locals: 0,
-        encoded_xor_expressions: 0,
-        encoded_tables: 0,
-        indirect_calls: 0,
-        integrity_checks: 0,
-        virtualization_eligible: 0,
-        virtualized: 0,
-        virtualization_skipped: 0,
-        virtualization_report: "",
-        opaque_predicates: 0,
-        anti_debug_checks: 0,
-        conditionals: 0,
-        loops: 0,
-        flattened: 0,
-        expression_flattened: 0,
-        statement_flattened: 0,
-        skipped_cfg: 0,
-        skip_reasons: [],
-    }
-    let project_sources: Vec<str> = []
-    let project_paths: Vec<str> = []
-    let project_entry_indices: Vec<u64> = []
-    for i in 0..entries.len() {
-        if !(entries[i].kind is .File) ||
-            !project_is_blood_source(entries[i].relative_path)
-        { continue }
-        let source_path = std.path.join(root, entries[i].relative_path)
-        project_sources.push(std.sys.Fs.read_text(source_path)?)
-        project_paths.push(entries[i].relative_path.clone())
-        project_entry_indices.push(i)
-    }
-    let project_renames = if config.rename && config.private_functions {
-        rename_project_private_sources(
-            project_sources,
-            project_paths,
-            seed,
-            preserve,
-            config.name_strategy,
-            config.name_character_set,
-        )?
-    } else {
-        ProjectRenameResult {
-            sources: project_sources.clone(),
-            mapping: "",
-            renamed: 0,
-        }
-    }
-    report.renamed += project_renames.renamed
-    report.mapping.push(project_renames.mapping)
-    for i in 0..project_entry_indices.len() {
-        entries[project_entry_indices[i]].transformed_source =
-            project_renames.sources[i].clone()
-    }
-    for i in 0..entries.len() {
-        let kind = entries[i].kind
-        let relative_path = entries[i].relative_path.clone()
-        if !(kind is .File) || !project_is_blood_source(relative_path) { continue }
-        let source = entries[i].transformed_source.clone()
-        let file_seed = ((seed % 4294967291u64) + (i % 4294967291u64)) % 4294967291u64
-        let string_key = if randomize_string_keys {
-            std.sys.Random.bytes(32u64)?
-        } else {
-            reproducible_string_key(file_seed)
-        }
-        let result = obfuscate_with_config_and_string_key(
-            source,
-            file_seed,
-            preserve,
-            project_config,
-            string_key.view_of(),
-        )?
-        entries[i].is_source = true
-        entries[i].transformed_source = result.text.clone()
-        report.source_files += 1
-        report.source_bytes += source.len()
-        report.generated_bytes += result.text.len()
-        for line in result.mapping.lines() {
-            if line.starts_with("fibrin") || line.starts_with("#") { continue }
-            report.mapping.push("${relative_path}\t${line}\n")
-        }
-        report.renamed += result.renamed
-        report.strings += result.strings
-        report.numbers += result.numbers
-        report.booleans += result.boolean_expressions
-        report.comparisons += result.comparison_expressions
-        report.data_flow_operands += result.data_flow_operands
-        report.data_flow_dependencies += result.data_flow_dependencies
-        report.encoded_locals += result.encoded_locals
-        report.encoded_xor_expressions += result.encoded_xor_expressions
-        report.encoded_tables += result.encoded_tables
-        report.indirect_calls += result.indirect_calls
-        report.integrity_checks += result.integrity_checks
-        report.virtualization_eligible += result.virtualization_eligible
-        report.virtualized += result.virtualized
-        report.virtualization_skipped += result.virtualization_skipped
-        report.opaque_predicates += result.opaque_predicates
-        report.anti_debug_checks += result.anti_debug_checks
-        if result.virtualization_report != "" {
-            report.virtualization_report.push("${relative_path}:\n${result.virtualization_report}")
-        }
-        report.conditionals += result.control_flow
-        report.loops += result.loops_restructured
-        report.flattened += result.flattened_functions
-        report.expression_flattened += result.expression_flattened_functions
-        report.statement_flattened += result.statement_flattened_functions
-        report.skipped_cfg += result.cfg_skipped
-        for reason in result.cfg_skip_reasons {
-            report.skip_reasons.push("${relative_path}: ${reason}")
-        }
-    }
-    // In project mode, emit one VM after all source transformations complete.
-    if config.virtualize && project_entry_indices.len() > 0u64 {
-        let transformed_project_sources: Vec<str> = []
-        for entry_index in project_entry_indices {
-            transformed_project_sources.push(entries[entry_index].transformed_source.clone())
-        }
-        let project_vm = project_virtualize_sources(
-            transformed_project_sources.view_of(),
-            seed,
-            config.name_strategy,
-            config.name_character_set,
-        )?
-        for source_index in 0..project_entry_indices.len() {
-            entries[project_entry_indices[source_index]].transformed_source =
-                project_vm.sources[source_index].clone()
-        }
-        report.virtualization_eligible += project_vm.eligible
-        report.virtualized += project_vm.virtualized
-        report.virtualization_skipped += project_vm.skipped
-        if project_vm.report != "" {
-            report.virtualization_report.push("whole-project VM image:\n")
-            report.virtualization_report.push(project_vm.report)
-        }
-    }
-
-    // A constant used only by a function that was virtualized may become
-    // dead after its value has been embedded in bytecode. Resolve liveness
-    // across the whole transformed project before removing private constants.
-    let final_sources: Vec<str> = []
-    let final_source_entries: Vec<u64> = []
-    for i in 0..entries.len() {
-        if entries[i].is_source {
-            final_sources.push(entries[i].transformed_source.clone())
-            final_source_entries.push(i)
-        }
-    }
-    if final_sources.len() > 0u64 {
-        let cleaned_sources = eliminate_project_dead_private_constants(final_sources)?
-        for i in 0..final_source_entries.len() {
-            let cleaned = if config.minify {
-                fibrin.modules.source.compact_source(cleaned_sources[i])?
-            } else {
-                cleaned_sources[i].clone()
-            }
-            entries[final_source_entries[i]].transformed_source = cleaned
-        }
-        report.generated_bytes = 0u64
-        for i in 0..final_source_entries.len() {
-            report.generated_bytes += entries[final_source_entries[i]].transformed_source.len()
-        }
-    }
-    if report.source_files == 0 {
-        fail FrontendError {
-            kind: .Unsupported,
-            at: 0,
-            message: "project contains no transformable Blood source files",
-        }
-    }
-    if dry_run { return report }
-    if std.sys.Fs.exists(output_root)? {
-        fail std.sys.io(std.sys.IoKind.Exists, output_root)
-    }
-    let staging = "${output_root}.fibrin-stage"
-    if std.sys.Fs.exists(staging)? {
-        fail std.sys.io(std.sys.IoKind.Exists, staging)
-    }
-    std.sys.Fs.make_dir_all(staging)?
-    for entry in entries {
-        let source_path = std.path.join(root, entry.relative_path)
-        let destination = std.path.join(staging, entry.relative_path)
-        if entry.kind is .Dir {
-            std.sys.Fs.make_dir_all(destination)?
-        } else if entry.kind is .Symlink {
-            let link_target = std.sys.Fs.read_link(source_path)?
-            std.sys.Fs.symlink(link_target, destination)?
-        } else if entry.kind is .File {
-            if entry.is_source {
-                std.sys.Fs.write_atomic(destination, entry.transformed_source)?
-            } else if config.anti_debug && entry.relative_path == "package.blood" {
-                std.sys.Fs.write_atomic(destination, entry.transformed_source)?
-            } else {
-                let _ = std.sys.Fs.copy_file_with(
-                    source_path,
-                    destination,
-                    std.sys.CopyOptions {},
-                )?
-            }
-        } else {
-            fail std.sys.io(std.sys.IoKind.Invalid, source_path)
-        }
-    }
-    std.sys.Fs.rename(staging, output_root)?
-    report
-}
-
-priv fn parse_seed(text: str) -> Option<u64> {
-    let parsed = try { std.num.parse_u64(text)? } catch {
-        std.Malformed { .. } => return .None
-        std.Overflow { .. } => return .None
-    }
-    .Some(parsed)
-}
-
-priv fn equal_any(text: str, a: str, b: str) -> bool {
-    text == a || text == b
-}
-
-priv fn fresh_build_seed() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
-    let bytes = std.sys.Random.bytes(8u64)?
-    std.bytes.load_u64_be(bytes.view_of(), 0u64)
-}
-
-priv fn preset_defaults(preset: str) -> TransformConfig {
-    if preset == "safe" {
-        TransformConfig {
-            control_flow: false,
-            comparisons: false,
-        }
-    } else if preset == "aggressive" {
-        TransformConfig {
-            flatten: true,
-            aggressive: true,
-            data_flow: true,
-            data_encoding: true,
-            private_call_indirection: true,
-            minify: true,
-            opaque_predicates: true,
-        }
-    } else if preset == "hardened" {
-        TransformConfig {
-            // VM-preflighted functions are protected from source CFG rewrites.
-            // Other eligible functions still receive source-level flow obfuscation.
-            control_flow: true,
-            flatten: true,
-            aggressive: true,
-            data_flow: true,
-            data_encoding: true,
-            private_call_indirection: true,
-            virtualize: true,
-            minify: true,
-            opaque_predicates: true,
-            name_strategy: .Opaque,
-        }
-    } else {
-        TransformConfig { flatten: true, data_flow: true, data_encoding: true }
-    }
-}
-
 pub fn run(args: [str]) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Random }
     fails { std.sys.IoError, std.Malformed, std.os.Errno }
 {
-    if args.len() == 0 { return help()? }
+    if args.len() == 0u64 { return help()? }
     let command = args[0]
     if command == "help" || command == "--help" || command == "-h" { return help()? }
-    if command == "version" {
-        std.sys.Stdio.write_out("fibrin 0.1.0 (Blood 0.0.23)\n")?
-        return 0
-    }
+    if command == "version" || command == "--version" || command == "-V" { return cli_version()? }
     if command == "ast" {
-        if args.len() < 2 {
-            std.sys.Stdio.eprintln("ast requires an input file")
-            return 2
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("error: ast requires an input file")
+            return 2u8
         }
         let tree = false
         let symbols = false
-        let i: u64 = 2
-        while i < args.len() {
-            if args[i] == "--tree" { tree = true }
-            else if args[i] == "--symbols" { symbols = true }
+        let index: u64 = 2u64
+        while index < args.len() {
+            if args[index] == "--tree" { tree = true }
+            else if args[index] == "--symbols" { symbols = true }
             else {
-                std.sys.Stdio.eprintln("unknown ast option `${args[i]}`")
-                return 2
+                std.sys.Stdio.eprintln("error: unknown ast option `${args[index]}`")
+                return 2u8
             }
-            i += 1
+            index += 1u64
         }
         return ast_file(args[1], tree, symbols)?
     }
     if command == "inspect" || command == "verify" {
-        if args.len() != 2 {
-            std.sys.Stdio.eprintln("expected exactly one input file")
-            return 2
+        if args.len() != 2u64 {
+            std.sys.Stdio.eprintln("error: expected exactly one input file")
+            return 2u8
         }
         if command == "inspect" { return inspect_file(args[1])? }
         return verify_file(args[1])?
     }
     if command != "obfuscate" {
-        std.sys.Stdio.eprintln("unknown command `${command}`; run `fibrin help`")
-        return 2
+        std.sys.Stdio.eprintln("error: unknown command `${command}`; run `fibrin help`")
+        return 2u8
+    }
+    if args.len() > 1u64 && (args[1] == "--help" || args[1] == "-h") {
+        return help()?
     }
 
-    let input: str = ""
-    let output: str = ""
-    let mapping_path: str = ""
-    let seed: u64 = 0
-    let seed_set = false
-    let preserve: Vec<str> = []
-    let dry_run = false
-    let overwrite = false
-    let no_rename = false
-    let no_strings = false
-    let no_numbers = false
-    let no_expressions = false
-    let no_booleans = false
-    let no_comparisons = false
-    let data_flow = false
-    let no_data_flow = false
-    let data_encoding = false
-    let no_data_encoding = false
-    let indirect_calls = false
-    let no_indirect_calls = false
-    let virtualize = false
-    let no_virtualize = false
-    let minify = false
-    let no_minify = false
-    let opaque = false
-    let no_opaque = false
-    let anti_debug = false
-    let no_anti_debug = false
-    let name_strategy_set = false
-    let no_control_flow = false
-    let flatten = false
-    let preset: str = "balanced"
-    let name_strategy: NameStrategy = .Mixed
-    let name_character_set: NameCharacterSet = .Alphanumeric
-    let recursive = false
-    let detailed_report = false
-    let i: u64 = 1
-    while i < args.len() {
-        let arg = args[i]
-        if equal_any(arg, "-o", "--out") {
-            if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("--out requires a path")
-                return 2
-            }
-            output = args[i + 1].clone()
-            i += 2
-        } else if arg == "--mapping" {
-            if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("--mapping requires an output path")
-                return 2
-            }
-            mapping_path = args[i + 1].clone()
-            i += 2
-        } else if arg == "--preset" {
-            if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("--preset requires safe, balanced, aggressive, or hardened")
-                return 2
-            }
-            let selected = args[i + 1]
-            if selected != "safe" && selected != "balanced" && selected != "aggressive" && selected != "hardened" {
-                std.sys.Stdio.eprintln("unknown preset `${selected}`")
-                return 2
-            }
-            preset = selected.clone()
-            i += 2
-        } else if arg == "--names" {
-            if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("--names requires compact, opaque, mixed, or contextual")
-                return 2
-            }
-            let selected = args[i + 1]
-            if selected == "compact" { name_strategy = .Compact }
-            else if selected == "opaque" { name_strategy = .Opaque }
-            else if selected == "mixed" { name_strategy = .Mixed }
-            else if selected == "contextual" { name_strategy = .Contextual }
-            else {
-                std.sys.Stdio.eprintln("unknown naming strategy `${selected}`")
-                return 2
-            }
-            name_strategy_set = true
-            i += 2
-        } else if arg == "--name-charset" {
-            if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("--name-charset requires letters or alphanumeric")
-                return 2
-            }
-            let selected = args[i + 1]
-            if selected == "letters" { name_character_set = .Letters }
-            else if selected == "alphanumeric" { name_character_set = .Alphanumeric }
-            else {
-                std.sys.Stdio.eprintln("unknown name character set `${selected}`")
-                return 2
-            }
-            i += 2
-        } else if arg == "--seed" {
-            if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("--seed requires a non-negative integer")
-                return 2
-            }
-            let parsed = parse_seed(args[i + 1])
-            if parsed is .None {
-                std.sys.Stdio.eprintln("invalid seed `${args[i + 1]}`")
-                return 2
-            }
-            seed = parsed.unwrap_or(0)
-            seed_set = true
-            i += 2
-        } else if arg == "--preserve" {
-            if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("--preserve requires an identifier")
-                return 2
-            }
-            preserve.push(args[i + 1].clone())
-            i += 2
-        } else if arg == "--dry-run" {
-            dry_run = true
-            i += 1
-        } else if arg == "--overwrite" {
-            overwrite = true
-            i += 1
-        } else if arg == "--no-rename" {
-            no_rename = true
-            i += 1
-        } else if arg == "--no-strings" {
-            no_strings = true
-            i += 1
-        } else if arg == "--no-numbers" {
-            no_numbers = true
-            i += 1
-        } else if arg == "--no-expressions" {
-            no_expressions = true
-            i += 1
-        } else if arg == "--no-booleans" {
-            no_booleans = true
-            i += 1
-        } else if arg == "--no-comparisons" {
-            no_comparisons = true
-            i += 1
-        } else if arg == "--data-flow" {
-            data_flow = true
-            i += 1
-        } else if arg == "--no-data-flow" {
-            no_data_flow = true
-            i += 1
-        } else if arg == "--data-encoding" {
-            data_encoding = true
-            i += 1
-        } else if arg == "--no-data-encoding" {
-            no_data_encoding = true
-            i += 1
-        } else if arg == "--indirect-calls" {
-            indirect_calls = true
-            i += 1
-        } else if arg == "--no-indirect-calls" {
-            no_indirect_calls = true
-            i += 1
-        } else if arg == "--virtualize" {
-            virtualize = true
-            i += 1
-        } else if arg == "--no-virtualize" {
-            no_virtualize = true
-            i += 1
-        } else if arg == "--minify" {
-            minify = true
-            i += 1
-        } else if arg == "--no-minify" {
-            no_minify = true
-            i += 1
-        } else if arg == "--opaque" {
-            opaque = true
-            i += 1
-        } else if arg == "--no-opaque" {
-            no_opaque = true
-            i += 1
-        } else if arg == "--anti-debug" {
-            anti_debug = true
-            i += 1
-        } else if arg == "--no-anti-debug" {
-            no_anti_debug = true
-            i += 1
-        } else if arg == "--no-control-flow" {
-            no_control_flow = true
-            i += 1
-        } else if arg == "--flatten" {
-            flatten = true
-            i += 1
-        } else if arg == "--recursive" {
-            recursive = true
-            i += 1
-        } else if arg == "--report" {
-            detailed_report = true
-            i += 1
-        } else if arg.starts_with("-") {
-            std.sys.Stdio.eprintln("unknown option `${arg}`")
-            return 2
-        } else if input == "" {
-            input = arg.clone()
-            i += 1
-        } else {
-            std.sys.Stdio.eprintln("unexpected extra input `${arg}`")
-            return 2
+    let options = try { parse_obfuscate_options(args)? } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            return 2u8
         }
     }
-    if input == "" || output == "" {
-        std.sys.Stdio.eprintln("obfuscate requires an input file and -o/--out output path")
-        return 2
-    }
+    let input = options.input.clone()
+    let output = options.output.clone()
+    let mapping_path = options.mapping_path.clone()
+    let report_path = options.report_path.clone()
+    let seed = if options.seed_set { options.seed } else { fresh_build_seed()? }
+    let seed_source = if options.seed_set { "explicit" } else { "OS-random" }
+    let config = options.config
+
     if std.path.normalize(input) == std.path.normalize(output) {
-        std.sys.Stdio.eprintln("input and output paths must differ")
-        return 2
+        std.sys.Stdio.eprintln("error: input and output paths must differ")
+        return 2u8
     }
     if mapping_path != "" &&
         (std.path.normalize(mapping_path) == std.path.normalize(input) ||
             std.path.normalize(mapping_path) == std.path.normalize(output))
     {
-        std.sys.Stdio.eprintln("mapping, input, and output paths must all differ")
-        return 2
+        std.sys.Stdio.eprintln("error: mapping, input, and output paths must all differ")
+        return 2u8
     }
-    if mapping_path != "" && std.sys.Fs.exists(mapping_path)? && !overwrite {
-        std.sys.Stdio.eprintln("mapping file already exists (pass --overwrite to replace it)")
-        return 2
+    if report_path != "" &&
+        (std.path.normalize(report_path) == std.path.normalize(input) ||
+            std.path.normalize(report_path) == std.path.normalize(output) ||
+            std.path.normalize(report_path) == std.path.normalize(mapping_path))
+    {
+        std.sys.Stdio.eprintln("error: report, mapping, input, and output paths must all differ")
+        return 2u8
     }
-    if !seed_set {
-        seed = fresh_build_seed()?
-    }
-    let seed_source = if seed_set { "explicit" } else { "OS-random" }
-    let defaults = preset_defaults(preset)
-    let config = TransformConfig {
-        rename: defaults.rename && !no_rename,
-        strings: defaults.strings && !no_strings,
-        numbers: defaults.numbers && !no_numbers,
-        expressions: defaults.expressions && !no_expressions,
-        control_flow: defaults.control_flow && !no_control_flow,
-        booleans: defaults.booleans && !no_booleans && !no_expressions,
-        comparisons: defaults.comparisons && !no_comparisons && !no_expressions,
-        data_flow: (defaults.data_flow || data_flow) && !no_data_flow,
-        data_encoding: (defaults.data_encoding || data_encoding) && !no_data_encoding,
-        private_call_indirection:
-            (defaults.private_call_indirection || indirect_calls) && !no_indirect_calls,
-        virtualize: (defaults.virtualize || virtualize) && !no_virtualize,
-        flatten: !no_control_flow && (flatten || defaults.flatten),
-        aggressive: defaults.aggressive,
-        name_strategy: if name_strategy_set { name_strategy } else { defaults.name_strategy },
-        name_character_set,
-        minify: (defaults.minify || minify) && !no_minify,
-        opaque_predicates: (defaults.opaque_predicates || opaque) && !no_opaque,
-        anti_debug: anti_debug && !no_anti_debug,
-    }
-    if std.sys.Fs.stat(input)?.kind is .Dir {
-        if !recursive {
-            std.sys.Stdio.eprintln("directory input requires --recursive")
-            return 2
+    if !options.dry_run && mapping_path != "" && std.sys.Fs.exists(mapping_path)? {
+        if std.sys.Fs.stat(mapping_path)?.kind is .Dir {
+            std.sys.Stdio.eprintln("error: mapping destination must be a file path")
+            return 2u8
         }
-        if std.sys.Fs.exists(output)? {
-            std.sys.Stdio.eprintln("project output directory must not already exist; choose a new path")
-            return 2
+        if !options.overwrite {
+            std.sys.Stdio.eprintln("error: mapping file already exists (pass --overwrite to replace it)")
+            return 2u8
+        }
+    }
+    if !options.dry_run && report_path != "" && std.sys.Fs.exists(report_path)? {
+        if std.sys.Fs.stat(report_path)?.kind is .Dir {
+            std.sys.Stdio.eprintln("error: report destination must be a file path")
+            return 2u8
+        }
+        if !options.overwrite {
+            std.sys.Stdio.eprintln("error: report file already exists (pass --overwrite to replace it)")
+            return 2u8
+        }
+    }
+    if !options.quiet { cli_banner()? }
+    let project_input = std.sys.Fs.stat(input)?.kind is .Dir
+    if options.verbose {
+        let display_config = config
+        if project_input { display_config.defer_virtualization = config.virtualize }
+        cli_print_pass_plan(display_config)?
+    }
+
+    if !project_input && !options.dry_run && std.sys.Fs.exists(output)? {
+        if std.sys.Fs.stat(output)?.kind is .Dir {
+            std.sys.Stdio.eprintln("error: file output path points to a directory")
+            return 2u8
+        }
+        if !options.overwrite {
+            std.sys.Stdio.eprintln("error: output already exists (pass --overwrite to replace it)")
+            return 2u8
+        }
+    }
+
+    if project_input {
+        if !options.recursive {
+            std.sys.Stdio.eprintln("error: directory input requires --recursive")
+            return 2u8
+        }
+        if !options.dry_run && std.sys.Fs.exists(output)? {
+            std.sys.Stdio.eprintln("error: project output directory must not already exist; choose a new path")
+            return 2u8
         }
         let input_root = std.sys.Fs.resolve(input)?
         let output_root = std.sys.Fs.resolve(output)?
-        let mapping_root = if mapping_path != "" {
-            std.sys.Fs.resolve(mapping_path)?
-        } else { "" }
+        let mapping_root = if mapping_path != "" { std.sys.Fs.resolve(mapping_path)? } else { "" }
+        let report_root = if report_path != "" { std.sys.Fs.resolve(report_path)? } else { "" }
         let input_prefix = if input_root.ends_with("/") { input_root.clone() } else { "${input_root}/" }
         let output_prefix = if output_root.ends_with("/") { output_root.clone() } else { "${output_root}/" }
         if mapping_path != "" &&
             (mapping_root == input_root || mapping_root.starts_with(input_prefix) ||
                 mapping_root == output_root || mapping_root.starts_with(output_prefix))
         {
-            std.sys.Stdio.eprintln("project mapping must be outside both input and output directories")
-            return 2
+            std.sys.Stdio.eprintln("error: project mapping must be outside both input and output directories")
+            return 2u8
         }
+        if report_path != "" &&
+            (report_root == input_root || report_root.starts_with(input_prefix) ||
+                report_root == output_root || report_root.starts_with(output_prefix))
+        {
+            std.sys.Stdio.eprintln("error: project report must be outside both input and output directories")
+            return 2u8
+        }
+        cli_progress(!options.quiet, 1u64, 4u64, "Preparing recursive project build")?
+        cli_progress(!options.quiet, 2u64, 4u64, "Transforming, validating and staging project sources")?
         let project = try {
             project_transform(
-                input, output, seed, !seed_set, preserve.view_of(), config, dry_run,
+                input,
+                output,
+                seed,
+                !options.seed_set,
+                options.preserve.view_of(),
+                config,
+                options.dry_run,
             )?
         } catch {
             FrontendError { at, message, .. } => {
-                std.sys.Stdio.eprintln("cannot transform project at byte ${at}: ${message}")
-                return 1
+                std.sys.Stdio.eprintln("error: project transformation failed at byte ${at}: ${message}")
+                return 1u8
             }
             _ => ?
         }
-        if mapping_path != "" && !dry_run {
-            std.sys.Fs.write_atomic(mapping_path, project.mapping)?
+        let summary = "Build seed: ${seed} (${seed_source}); source files: ${project.source_files}; input bytes: ${project.source_bytes}; generated bytes: ${project.generated_bytes}; declarations renamed: ${project.renamed}; strings: ${project.strings}; integrity checks: ${project.integrity_checks}; numbers: ${project.numbers}; Boolean expressions: ${project.booleans}; comparisons: ${project.comparisons}; data-flow operand blocks: ${project.data_flow_operands}; dependency blocks: ${project.data_flow_dependencies}; encoded integer storage slots: ${project.encoded_locals}; encoded XOR expressions: ${project.encoded_xor_expressions}; encoded lookup tables: ${project.encoded_tables}; multi-target private dispatch sites: ${project.indirect_calls}; virtualized functions: ${project.virtualized}/${project.virtualization_eligible} eligible (${project.virtualization_skipped} skipped); opaque predicates: ${project.opaque_predicates}; anti-debug checks: ${project.anti_debug_checks}; conditionals: ${project.conditionals}; loops: ${project.loops}; expression CFGs flattened: ${project.expression_flattened}; statement CFGs flattened: ${project.statement_flattened}; CFG skips: ${project.skipped_cfg}.\n"
+        let detail = summary.clone()
+        detail.push("\nVM virtualization decisions:\n")
+        detail.push(project.virtualization_report.clone())
+        detail.push("\nSkipped transformations:\n")
+        for reason in project.skip_reasons.view_of() {
+            detail.push("  CFG flattening skipped: ${reason}.\n")
         }
-        std.sys.Stdio.write_out("Build seed: ${seed} (${seed_source}); source files: ${project.source_files}; input bytes: ${project.source_bytes}; generated bytes: ${project.generated_bytes}; declarations renamed: ${project.renamed}; strings: ${project.strings}; integrity checks: ${project.integrity_checks}; numbers: ${project.numbers}; Boolean expressions: ${project.booleans}; comparisons: ${project.comparisons}; data-flow operand blocks: ${project.data_flow_operands}; dependency blocks: ${project.data_flow_dependencies}; encoded integer storage slots: ${project.encoded_locals}; encoded XOR expressions: ${project.encoded_xor_expressions}; encoded lookup tables: ${project.encoded_tables}; multi-target private dispatch sites: ${project.indirect_calls}; virtualized functions: ${project.virtualized}/${project.virtualization_eligible} eligible (${project.virtualization_skipped} skipped); opaque predicates: ${project.opaque_predicates}; anti-debug checks: ${project.anti_debug_checks}; conditionals: ${project.conditionals}; loops: ${project.loops}; expression CFGs flattened: ${project.expression_flattened}; statement CFGs flattened: ${project.statement_flattened}; CFG skips: ${project.skipped_cfg}.\n")?
-        if detailed_report {
-            std.sys.Stdio.write_out(project.virtualization_report)?
-            for reason in project.skip_reasons {
-                std.sys.Stdio.write_out("CFG flattening skipped: ${reason}.\n")?
+        if options.dry_run {
+            if !options.quiet {
+                if options.verbose { std.sys.Stdio.write_out("Dry run:\n${detail}")? }
+                else { std.sys.Stdio.write_out("Dry run: ${summary}")? }
             }
+            return 0u8
         }
-        return 0
+        cli_progress(!options.quiet, 3u64, 4u64, "Writing mapping and detailed report files")?
+        if mapping_path != "" { std.sys.Fs.write_atomic(mapping_path, project.mapping.clone())? }
+        if report_path != "" { std.sys.Fs.write_atomic(report_path, detail.clone())? }
+        cli_progress(!options.quiet, 4u64, 4u64, "Finalizing build summary")?
+        if !options.quiet {
+            if options.verbose { std.sys.Stdio.write_out(detail)? }
+            else { std.sys.Stdio.write_out(summary)? }
+        }
+        return 0u8
     }
+
+    cli_progress(!options.quiet, 1u64, 4u64, "Reading and analyzing input source")?
     let source = std.sys.Fs.read_text(input)?
-    let string_key = if seed_set {
+    let string_key = if options.seed_set {
         reproducible_string_key(seed)
     } else {
         std.sys.Random.bytes(32u64)?
     }
+    cli_progress(!options.quiet, 2u64, 4u64, "Running ordered transformation pipeline")?
     let result = try {
         obfuscate_with_config_and_string_key(
             source,
             seed,
-            preserve.view_of(),
+            options.preserve.view_of(),
             config,
             string_key.view_of(),
         )?
     } catch {
         FrontendError { at, message, .. } => {
-            std.sys.Stdio.eprintln("cannot transform input at byte ${at}: ${message}")
-            return 1
+            std.sys.Stdio.eprintln("error: transformation failed at byte ${at}: ${message}")
+            return 1u8
         }
     }
-    let summary = "Build seed: ${seed} (${seed_source}); functions analyzed: ${result.functions}; declarations renamed: ${result.renamed}; strings encoded: ${result.strings} (${result.string_bytes} bytes); integrity checks: ${result.integrity_checks}; numeric literals transformed: ${result.numbers} (${result.number_expressions} expression forms); boolean expressions transformed: ${result.boolean_expressions}; comparisons transformed: ${result.comparison_expressions}; data-flow operand blocks: ${result.data_flow_operands}; dependency blocks: ${result.data_flow_dependencies}; encoded integer storage slots: ${result.encoded_locals}; encoded XOR expressions: ${result.encoded_xor_expressions}; encoded lookup tables: ${result.encoded_tables}; multi-target private dispatch sites: ${result.indirect_calls}; virtualized functions: ${result.virtualized}/${result.virtualization_eligible} eligible (${result.virtualization_skipped} skipped); opaque predicates: ${result.opaque_predicates}; anti-debug checks: ${result.anti_debug_checks}; conditionals restructured: ${result.control_flow}; while loops restructured: ${result.loops_restructured}; expression CFGs flattened: ${result.expression_flattened_functions}; statement CFGs flattened: ${result.statement_flattened_functions}; CFG functions skipped: ${result.cfg_skipped}; preserved bindings: ${result.skipped}.\n"
-    if dry_run {
-        std.sys.Stdio.write_out("Dry run: ${summary}")?
-        return 0
+    let summary = "Build seed: ${seed} (${seed_source}); functions analyzed: ${result.functions}; declarations renamed: ${result.renamed}; strings encoded: ${result.strings} (${result.string_bytes} bytes); integrity checks: ${result.integrity_checks}; numeric literals transformed: ${result.numbers} (${result.number_expressions} expression forms); Boolean expressions: ${result.boolean_expressions}; comparisons: ${result.comparison_expressions}; data-flow operand blocks: ${result.data_flow_operands}; dependency blocks: ${result.data_flow_dependencies}; encoded integer storage slots: ${result.encoded_locals}; encoded XOR expressions: ${result.encoded_xor_expressions}; encoded lookup tables: ${result.encoded_tables}; multi-target private dispatch sites: ${result.indirect_calls}; virtualized functions: ${result.virtualized}/${result.virtualization_eligible} eligible (${result.virtualization_skipped} skipped); opaque predicates: ${result.opaque_predicates}; anti-debug checks: ${result.anti_debug_checks}; conditionals restructured: ${result.control_flow}; loops restructured: ${result.loops_restructured}; expression CFGs flattened: ${result.expression_flattened_functions}; statement CFGs flattened: ${result.statement_flattened_functions}; CFG functions skipped: ${result.cfg_skipped}; preserved bindings: ${result.skipped}.\n"
+    let detail = summary.clone()
+    detail.push("\nOutput bytes: ${result.text.len()}.\n")
+    detail.push("\nVM virtualization decisions:\n")
+    detail.push(result.virtualization_report.clone())
+    detail.push("\nSkipped transformations:\n")
+    for reason in result.cfg_skip_reasons.view_of() {
+        detail.push("  CFG flattening skipped: ${reason}.\n")
     }
-    if std.sys.Fs.exists(output)? && !overwrite {
-        std.sys.Stdio.eprintln("output already exists (pass --overwrite to replace it)")
-        return 2
-    }
-    std.sys.Fs.write_atomic(output, result.text)?
-    if mapping_path != "" { std.sys.Fs.write_atomic(mapping_path, result.mapping)? }
-    std.sys.Stdio.write_out(summary)?
-    if detailed_report {
-        std.sys.Stdio.write_out("Output bytes: ${result.text.len()}.\n")?
-        std.sys.Stdio.write_out(result.virtualization_report)?
-        for reason in result.cfg_skip_reasons {
-            std.sys.Stdio.write_out("CFG flattening skipped: ${reason}.\n")?
+    if options.dry_run {
+        if !options.quiet {
+            if options.verbose { std.sys.Stdio.write_out("Dry run:\n${detail}")? }
+            else { std.sys.Stdio.write_out("Dry run: ${summary}")? }
         }
+        return 0u8
     }
-    0
-}
-
-test "invalid seeds are rejected" {
-    assert parse_seed("123") is .Some(123)
-    assert parse_seed("-1") is .None
-    assert parse_seed("12x") is .None
-}
-
-test "explicit build seeds remain parseable and reproducible" {
-    assert parse_seed("0") is .Some(0u64)
-    assert parse_seed("1337") is .Some(1337u64)
-    assert parse_seed("18446744073709551615") is .Some(std.u64.MAX)
-    assert parse_seed("-1") is .None
-}
-
-test "presets enable distinct conservative and aggressive behavior" {
-    let safe = preset_defaults("safe")
-    let balanced = preset_defaults("balanced")
-    let aggressive = preset_defaults("aggressive")
-    let hardened = preset_defaults("hardened")
-    assert !safe.control_flow
-    assert !safe.flatten
-    assert !safe.comparisons
-    assert balanced.control_flow
-    assert balanced.flatten
-    assert balanced.data_encoding
-    assert !balanced.private_call_indirection
-    assert !balanced.aggressive
-    assert aggressive.control_flow
-    assert aggressive.flatten
-    assert aggressive.data_encoding
-    assert aggressive.private_call_indirection
-    assert aggressive.aggressive && aggressive.minify && aggressive.opaque_predicates
-    assert !balanced.opaque_predicates
-    assert hardened.control_flow && hardened.flatten && hardened.aggressive
-    assert hardened.data_flow && hardened.data_encoding && hardened.virtualize && hardened.minify
-    assert hardened.private_call_indirection
-    assert hardened.opaque_predicates
-    assert hardened.name_strategy is .Opaque
-}
-
-test "configured flattening is not bypassed by the default pass pipeline" {
-    let result = report(
-        "priv fn choose(flag: bool) -> u64 { if flag { 7 } else { 11 } }",
-        9,
-        [],
-        TransformConfig { flatten: true },
-    )?
-    assert result.flattened_functions == 1
+    cli_progress(!options.quiet, 3u64, 4u64, "Writing validated source and auxiliary artifacts")?
+    std.sys.Fs.write_atomic(output, result.text.clone())?
+    if mapping_path != "" { std.sys.Fs.write_atomic(mapping_path, result.mapping.clone())? }
+    if report_path != "" { std.sys.Fs.write_atomic(report_path, detail.clone())? }
+    cli_progress(!options.quiet, 4u64, 4u64, "Finalizing build summary")?
+    if !options.quiet {
+        if options.verbose { std.sys.Stdio.write_out(detail)? }
+        else { std.sys.Stdio.write_out(summary)? }
+    }
+    0u8
 }

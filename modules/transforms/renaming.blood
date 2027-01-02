@@ -1,0 +1,826 @@
+namespace fibrin
+
+priv fn angle_closes(source: str, token: Token) -> u64 {
+    let text = token_text(source, token)
+    if text == ">" { 1 }
+    else if text == ">>" { 2 }
+    else { 0 }
+}
+
+priv fn skip_generics(source: str, tokens: [Token], at: u64) -> Option<u64> {
+    if at >= tokens.len() || !is_punct(source, tokens[at], "<") { return .None }
+    let depth: u64 = 1
+    let i = at + 1
+    while i < tokens.len() {
+        if is_punct(source, tokens[i], "<") { depth += 1 }
+        else {
+            let closes = angle_closes(source, tokens[i])
+            if closes > 0 {
+                if closes >= depth { return .Some(i + 1) }
+                depth -= closes
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_function_body(source: str, lexed: Lexed, from: u64) -> Option<(u64, bool)> {
+    let tokens = lexed.tokens.view_of()
+    let supported: bool = true
+    let i = from
+    while i < tokens.len() {
+        let token = tokens[i]
+        if is_punct(source, token, ";") || is_punct(source, token, "=") { return .None }
+        if is_punct(source, token, "{") { return .Some((i, supported)) }
+        if is_word(source, token, "needs") ||
+            is_word(source, token, "fails") ||
+            is_word(source, token, "ensures") ||
+            is_word(source, token, "from")
+        {
+            supported = false
+            if i + 1 < tokens.len() && is_punct(source, tokens[i + 1], "{") {
+                let close = lexed.pairs[i + 1]
+                if close == std.u64.MAX { return .None }
+                i = close + 1
+                continue
+            }
+            return .None
+        }
+        if is_word(source, token, "requires") || is_word(source, token, "where") {
+            supported = false
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn function_region(source: str, lexed: Lexed, at: u64) -> Option<FunctionRegion> {
+    let tokens = lexed.tokens.view_of()
+    if at + 1 >= tokens.len() || !(tokens[at + 1].kind is .Word) { return .None }
+    let supported: bool = true
+    let i = at + 2
+    while i + 1 < tokens.len() && is_punct(source, tokens[i], ".") && tokens[i + 1].kind is .Word {
+        i += 2
+    }
+    let param_open = i
+    if param_open >= tokens.len() { return .None }
+    if is_punct(source, tokens[param_open], "<") {
+        supported = false
+        let after_generics = skip_generics(source, tokens, param_open) ?? return .None
+        param_open = after_generics
+    }
+    if param_open >= tokens.len() || !is_punct(source, tokens[param_open], "(") { return .None }
+    let param_close = lexed.pairs[param_open]
+    if param_close == std.u64.MAX { return .None }
+    let (body_open, header_supported) = find_function_body(source, lexed, param_close + 1) ?? return .None
+    let body_close = lexed.pairs[body_open]
+    if body_close == std.u64.MAX { return .None }
+    let fn_region = FunctionRegion {
+        param_open,
+        param_close,
+        body_open,
+        body_close,
+        supported: supported && header_supported,
+    }
+    .Some(fn_region)
+}
+
+priv fn push_binding(
+    source: str,
+    tokens: [Token],
+    mut bindings: Vec<Binding>,
+    name_token: u64,
+    scope: u64,
+    visible_from: u64,
+) {
+    let token = tokens[name_token]
+    let name = token_text(source, token)
+    let safe = name != "self" && name != "_" && !name.starts_with("r#")
+    bindings.push(Binding { name: name.to_owned(), name_token, scope, visible_from, safe })
+}
+
+priv fn mark_type_tokens(mut mask: Vec<bool>, lo: u64, hi: u64) {
+    for i in lo..hi { mask[i] = true }
+}
+
+priv fn param_segment(
+    source: str,
+    tokens: [Token],
+    start: u64,
+    end: u64,
+) -> Option<(u64, u64)> {
+    let colon = std.u64.MAX
+    let angle_depth: u64 = 0
+    let i = start
+    while i < end {
+        let token = tokens[i]
+        if token.kind is .Punctuation {
+            let text = token_text(source, token)
+            if text == "<" { angle_depth += 1 }
+            else if angle_closes(source, token) > 0 {
+                let n = angle_closes(source, token)
+                angle_depth = if n >= angle_depth { 0 } else { angle_depth - n }
+            } else if delimiter_open(text) {
+                let pair = i + 1
+                if pair < end { i = pair }
+            } else if text == ":" && angle_depth == 0 {
+                colon = i
+                break
+            }
+        }
+        i += 1
+    }
+    if colon == std.u64.MAX { return .None }
+    let name_token = start
+    while name_token < colon && tokens[name_token].kind is .Word &&
+        (is_word(source, tokens[name_token], "mut") || is_word(source, tokens[name_token], "move"))
+    {
+        name_token += 1
+    }
+    if name_token >= colon || !(tokens[name_token].kind is .Word) { return .None }
+    .Some((name_token, colon))
+}
+
+priv fn scan_params(source: str, lexed: Lexed, fn_region: FunctionRegion, mut scan: FunctionScan) {
+    let tokens = lexed.tokens.view_of()
+    let start = fn_region.param_open + 1
+    let end = fn_region.param_close
+    let segment_start = start
+    let angle_depth: u64 = 0
+    let i = start
+    while i <= end {
+        let at_end = i == end
+        if !at_end && tokens[i].kind is .Punctuation {
+            let text = token_text(source, tokens[i])
+            if text == "<" { angle_depth += 1 }
+            else if angle_closes(source, tokens[i]) > 0 {
+                let closes = angle_closes(source, tokens[i])
+                angle_depth = if closes >= angle_depth { 0 } else { angle_depth - closes }
+            } else if delimiter_open(text) {
+                let close = lexed.pairs[i]
+                if close != std.u64.MAX { i = close }
+            } else if text == "@" {
+                scan.supported = false
+            } else if text == "," && angle_depth == 0 {
+                scan_param_piece(source, tokens, segment_start, i, fn_region, mut scan)
+                segment_start = i + 1
+            }
+        }
+        if at_end {
+            scan_param_piece(source, tokens, segment_start, end, fn_region, mut scan)
+        }
+        i += 1
+    }
+}
+
+priv fn scan_param_piece(
+    source: str,
+    tokens: [Token],
+    start: u64,
+    end: u64,
+    fn_region: FunctionRegion,
+    mut scan: FunctionScan,
+) {
+    if start >= end { return }
+    let parsed = param_segment(source, tokens, start, end)
+    if parsed is .None {
+        scan.supported = false
+        return
+    }
+    let (name_token, colon) = parsed.unwrap_or((0, 0))
+    mark_type_tokens(mut scan.type_tokens, colon + 1, end)
+    if is_word(source, tokens[name_token], "self") || is_word(source, tokens[name_token], "_") { return }
+    if tokens[name_token].lo == tokens[name_token].hi { scan.supported = false; return }
+    push_binding(source, tokens, mut scan.bindings, name_token, 0, fn_region.body_open + 1)
+}
+
+priv fn expression_continues(source: str, tokens: [Token], previous: u64, current: u64) -> bool {
+    let prev = tokens[previous]
+    let now = tokens[current]
+    let prev_text = token_text(source, prev)
+    let now_text = token_text(source, now)
+    prev_text == "=" || prev_text == "+" || prev_text == "-" || prev_text == "*" ||
+        prev_text == "/" || prev_text == "%" || prev_text == "&&" || prev_text == "||" ||
+        prev_text == "??" || prev_text == "?" || prev_text == "." || prev_text == "," ||
+        prev_text == "->" || prev_text == "=>" || prev_text == ":" || prev_text == "&" ||
+        prev_text == "|" || prev_text == "<" || prev_text == ">" ||
+        now_text == "." || now_text == "," || now_text == "?" || now_text == "??" ||
+        now_text == "&&" || now_text == "||" || now_text == "+" || now_text == "-" ||
+        now_text == "*" || now_text == "/" || now_text == "%" || now_text == "="
+}
+
+priv fn let_statement_end(source: str, lexed: Lexed, equal: u64, body_close: u64) -> u64 {
+    let tokens = lexed.tokens.view_of()
+    let i = equal + 1
+    while i < body_close {
+        if is_punct(source, tokens[i], ";") { return i + 1 }
+        if tokens[i].newline_before && i > equal + 1 && !expression_continues(source, tokens, i - 1, i) {
+            return i
+        }
+        if tokens[i].kind is .Punctuation && delimiter_open(token_text(source, tokens[i])) {
+            let close = lexed.pairs[i]
+            if close != std.u64.MAX {
+                i = close + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    body_close
+}
+
+priv fn find_assignment(source: str, lexed: Lexed, from: u64, body_close: u64) -> Option<u64> {
+    let tokens = lexed.tokens.view_of()
+    let i = from
+    while i < body_close {
+        if is_punct(source, tokens[i], "=") { return .Some(i) }
+        if tokens[i].kind is .Punctuation && delimiter_open(token_text(source, tokens[i])) {
+            let close = lexed.pairs[i]
+            if close != std.u64.MAX { i = close + 1; continue }
+        }
+        if tokens[i].newline_before && i > from { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn build_scopes(source: str, lexed: Lexed, fn_region: FunctionRegion, mut scan: FunctionScan) {
+    let tokens = lexed.tokens.view_of()
+    let root = Scope { parent: std.u64.MAX, depth: 0 }
+    scan.scopes.push(root)
+    let stack: Vec<u64> = [0]
+    let stack_depth: u64 = 1
+    for i in fn_region.body_open + 1..fn_region.body_close {
+        let token = tokens[i]
+        let text = token_text(source, token)
+        if text == "}" {
+            scan.token_scopes[i] = stack[stack_depth - 1]
+            if stack_depth > 1 { stack_depth -= 1 }
+            continue
+        }
+        let current_scope = stack[stack_depth - 1]
+        scan.token_scopes[i] = current_scope
+        if text == "{" {
+            let child = scan.scopes.len()
+            scan.scopes.push(Scope { parent: current_scope, depth: scan.scopes[current_scope].depth + 1 })
+            if stack_depth == stack.len() { stack.push(child) } else { stack[stack_depth] = child }
+            stack_depth += 1
+        }
+        if is_word(source, token, "match") ||
+            is_word(source, token, "is") ||
+            is_word(source, token, "fn") ||
+            is_word(source, token, "where") ||
+            text == "@"
+        {
+            scan.supported = false
+        }
+        if !is_word(source, token, "let") { continue }
+        let name_index = i + 1
+        if name_index >= fn_region.body_close || !(tokens[name_index].kind is .Word) ||
+            is_word(source, tokens[name_index], "_") ||
+            token_text(source, tokens[name_index]).starts_with("r#")
+        {
+            scan.supported = false
+            continue
+        }
+        let next = name_index + 1
+        if next >= fn_region.body_close ||
+            !(is_punct(source, tokens[next], ":") || is_punct(source, tokens[next], "="))
+        {
+            scan.supported = false
+            continue
+        }
+        let equal = find_assignment(source, lexed, next, fn_region.body_close)
+        if equal is .None {
+            scan.supported = false
+            continue
+        }
+        let eq = equal.unwrap_or(0)
+        if is_punct(source, tokens[next], ":") {
+            mark_type_tokens(mut scan.type_tokens, next + 1, eq)
+        }
+        let statement_end = let_statement_end(source, lexed, eq, fn_region.body_close)
+        push_binding(source, tokens, mut scan.bindings, name_index, current_scope, statement_end)
+    }
+}
+
+priv fn find_loop_body(
+    source: str,
+    lexed: Lexed,
+    from: u64,
+    limit: u64,
+) -> Option<u64> {
+    let tokens = lexed.tokens.view_of()
+    let i = from
+    while i < limit {
+        let text = token_text(source, tokens[i])
+        if text == ";" { return .None }
+        if text == "(" || text == "[" {
+            let close = lexed.pairs[i]
+            if close == std.u64.MAX || close >= limit { return .None }
+            i = close + 1
+            continue
+        }
+        if text == "{" {
+            let close = lexed.pairs[i]
+            if close == std.u64.MAX || close >= limit { return .None }
+            let has_arrow = false
+            for j in i + 1..close {
+                if is_punct(source, tokens[j], "=>") { has_arrow = true }
+            }
+            if has_arrow {
+                i = close + 1
+                continue
+            }
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_loop_binders(
+    source: str,
+    lexed: Lexed,
+    fn_region: FunctionRegion,
+    mut scan: FunctionScan,
+) {
+    let tokens = lexed.tokens.view_of()
+    for i in fn_region.body_open + 1..fn_region.body_close {
+        if !is_word(source, tokens[i], "for") { continue }
+        let name_at = i + 1
+        if name_at + 1 >= fn_region.body_close ||
+            !(tokens[name_at].kind is .Word) ||
+            !is_word(source, tokens[name_at + 1], "in")
+        {
+            scan.supported = false
+            continue
+        }
+        let body = find_loop_body(source, lexed, name_at + 2, fn_region.body_close)
+        if body is .None {
+            scan.supported = false
+            continue
+        }
+        let body_open = body.unwrap_or(0)
+        let scope_token = body_open + 1
+        if scope_token >= fn_region.body_close ||
+            scan.token_scopes[scope_token] == std.u64.MAX
+        {
+            scan.supported = false
+            continue
+        }
+        push_binding(
+            source,
+            tokens,
+            mut scan.bindings,
+            name_at,
+            scan.token_scopes[scope_token],
+            scope_token,
+        )
+    }
+}
+
+priv fn add_closure_param(
+    source: str,
+    tokens: [Token],
+    start: u64,
+    end: u64,
+    scope: u64,
+    visible_from: u64,
+    mut scan: FunctionScan,
+) {
+    if start >= end { return }
+    let name_at = start
+    while name_at < end &&
+        (is_word(source, tokens[name_at], "mut") || is_word(source, tokens[name_at], "move"))
+    {
+        name_at += 1
+    }
+    if name_at >= end || !(tokens[name_at].kind is .Word) {
+        scan.supported = false
+        return
+    }
+    if is_word(source, tokens[name_at], "_") { return }
+    if name_at + 1 < end {
+        if !is_punct(source, tokens[name_at + 1], ":") {
+            scan.supported = false
+            return
+        }
+        mark_type_tokens(mut scan.type_tokens, name_at + 2, end)
+    }
+    push_binding(source, tokens, mut scan.bindings, name_at, scope, visible_from)
+}
+
+priv fn scan_closure_binders(
+    source: str,
+    lexed: Lexed,
+    fn_region: FunctionRegion,
+    mut scan: FunctionScan,
+) {
+    if !scan.supported { return }
+    let tokens = lexed.tokens.view_of()
+    for arrow in fn_region.body_open + 1..fn_region.body_close {
+        if !is_punct(source, tokens[arrow], "=>") { continue }
+        let scope = scan.token_scopes[arrow]
+        if scope == std.u64.MAX {
+            scan.supported = false
+            continue
+        }
+        let body_open = std.u64.MAX
+        let back = arrow
+        while back > fn_region.body_open + 1 {
+            back -= 1
+            if is_punct(source, tokens[back], "{") && lexed.pairs[back] > arrow {
+                body_open = back
+                break
+            }
+        }
+        if body_open == std.u64.MAX {
+            scan.supported = false
+            continue
+        }
+        if arrow == body_open + 1 { continue }
+        let previous = arrow - 1
+        if tokens[previous].kind is .Word {
+            let start = if previous > body_open + 1 &&
+                (is_word(source, tokens[previous - 1], "mut") ||
+                    is_word(source, tokens[previous - 1], "move"))
+            { previous - 1 } else { previous }
+            add_closure_param(source, tokens, start, arrow, scope, arrow + 1, mut scan)
+            continue
+        }
+        if is_punct(source, tokens[previous], ")") {
+            let params_open = lexed.pairs[previous]
+            if params_open == std.u64.MAX || params_open <= body_open {
+                scan.supported = false
+                continue
+            }
+            let start = params_open + 1
+            let segment = start
+            let i = start
+            while i <= previous {
+                let at_end = i == previous
+                if !at_end && is_punct(source, tokens[i], ",") {
+                    add_closure_param(source, tokens, segment, i, scope, arrow + 1, mut scan)
+                    segment = i + 1
+                }
+                if at_end { add_closure_param(source, tokens, segment, previous, scope, arrow + 1, mut scan) }
+                i += 1
+            }
+            continue
+        }
+        scan.supported = false
+    }
+}
+
+priv fn ancestor(scopes: [Scope], possible: u64, child: u64) -> bool {
+    let at = child
+    while at != std.u64.MAX {
+        if at == possible { return true }
+        if at >= scopes.len() { return false }
+        at = scopes[at].parent
+    }
+    false
+}
+
+priv fn resolve_binding(
+    source: str,
+    tokens: [Token],
+    bindings: [Binding],
+    scopes: [Scope],
+    token_scopes: [u64],
+    name: str,
+    at: u64,
+) -> u64 {
+    if at >= token_scopes.len() { return std.u64.MAX }
+    let use_scope = token_scopes[at]
+    if use_scope == std.u64.MAX { return std.u64.MAX }
+    let best = std.u64.MAX
+    for i in 0..bindings.len() {
+        let binding = bindings[i]
+        if binding.name != name || binding.visible_from > at ||
+            !ancestor(scopes, binding.scope, use_scope)
+        {
+            continue
+        }
+        if best == std.u64.MAX ||
+            scopes[binding.scope].depth > scopes[bindings[best].scope].depth ||
+            (binding.scope == bindings[best].scope && binding.visible_from > bindings[best].visible_from)
+        {
+            best = i
+        }
+    }
+    best
+}
+
+priv fn is_shorthand_field(source: str, tokens: [Token], at: u64) -> bool {
+    if at == 0 || at + 1 >= tokens.len() { return false }
+    let before = token_text(source, tokens[at - 1])
+    let after = token_text(source, tokens[at + 1])
+    (before == "{" || before == ",") && (after == "," || after == "}")
+}
+
+priv fn ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ident_tail(b: u8) -> bool {
+    ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn range_mentions_ident(source: str, lo: u64, hi: u64, name: str) -> bool {
+    let at = lo
+    while at < hi {
+        if !ident_start(source.byte(at)) {
+            at += 1
+            continue
+        }
+        let start = at
+        at += 1
+        while at < hi && ident_tail(source.byte(at)) { at += 1 }
+        if source[start..at] == name { return true }
+    }
+    false
+}
+
+priv fn interpolation_mentions(source: str, token: Token, name: str) -> bool {
+    let at = token.lo
+    while at + 1 < token.hi {
+        if source.byte(at) != '$' {
+            at += 1
+            continue
+        }
+        if source.byte(at + 1) == '$' {
+            at += 2
+            continue
+        }
+        let start = at + 1
+        if source.byte(start) == '{' {
+            let scan = start + 1
+            while scan < token.hi && source.byte(scan) != '}' { scan += 1 }
+            if range_mentions_ident(source, start + 1, scan, name) { return true }
+            at = if scan < token.hi { scan + 1 } else { scan }
+            continue
+        } else if ident_start(source.byte(start)) {
+            let word_end = start + 1
+            while word_end < token.hi && ident_tail(source.byte(word_end)) { word_end += 1 }
+            if source[start..word_end] == name { return true }
+            at = word_end
+            continue
+        } else {
+            at += 1
+            continue
+        }
+    }
+    false
+}
+
+priv fn protected_matches(source: str, tokens: [Token], mask: [bool], name: str) -> bool {
+    for i in 0..tokens.len() {
+        if mask[i] && tokens[i].kind is .Word && token_text(source, tokens[i]) == name { return true }
+    }
+    false
+}
+
+priv fn scan_function(
+    source: str,
+    lexed: Lexed,
+    fn_region: FunctionRegion,
+) -> FunctionScan {
+    let scan = FunctionScan {
+        bindings: [],
+        type_tokens: Vec.filled<bool>(lexed.tokens.len(), false),
+        token_scopes: Vec.filled<u64>(lexed.tokens.len(), std.u64.MAX),
+        scopes: [],
+        supported: true,
+    }
+    scan_params(source, lexed, fn_region, mut scan)
+    mark_type_tokens(mut scan.type_tokens, fn_region.param_close + 1, fn_region.body_open)
+    build_scopes(source, lexed, fn_region, mut scan)
+    scan_loop_binders(source, lexed, fn_region, mut scan)
+    scan_closure_binders(source, lexed, fn_region, mut scan)
+    scan
+}
+
+priv fn push_edit(mut edits: Vec<Edit>, source: str, tokens: [Token], index: u64, name: str) {
+    let token = tokens[index]
+    edits.push(Edit { lo: token.lo, hi: token.hi, text: name.clone() })
+}
+
+priv fn push_function_edits(
+    source: str,
+    lexed: Lexed,
+    fn_region: FunctionRegion,
+    mut scan: FunctionScan,
+    preserve: [str],
+    seed: u64,
+    mut serial: u64,
+    mut occupied: Vec<str>,
+    mut edits: Vec<Edit>,
+) -> (u64, u64, u64, bool) {
+    let tokens = lexed.tokens.view_of()
+    let skipped: u64 = 0
+    if !scan.supported {
+        return (0, scan.bindings.len(), serial, false)
+    }
+
+    for i in 0..scan.bindings.len() {
+        if protected_matches(source, tokens, scan.type_tokens, scan.bindings[i].name) {
+            scan.bindings[i].safe = false
+        }
+        for at in fn_region.body_open + 1..fn_region.body_close {
+            if tokens[at].kind is .String && tokens[at].interpolated &&
+                interpolation_mentions(source, tokens[at], scan.bindings[i].name)
+            {
+                scan.bindings[i].safe = false
+            }
+        }
+    }
+
+    let references: Vec<Reference> = []
+    for at in fn_region.body_open + 1..fn_region.body_close {
+        let token = tokens[at]
+        if !(token.kind is .Word) || scan.type_tokens[at] { continue }
+        let declared = for i in 0..scan.bindings.len() {
+            if scan.bindings[i].name_token == at { break true }
+        } else { false }
+        if declared { continue }
+        let name = token_text(source, token)
+        let target = resolve_binding(
+            source,
+            tokens,
+            scan.bindings.view_of(),
+            scan.scopes.view_of(),
+            scan.token_scopes.view_of(),
+            name,
+            at,
+        )
+        if target == std.u64.MAX { continue }
+        if at + 1 < tokens.len() && is_punct(source, tokens[at + 1], ".") {
+            scan.bindings[target].safe = false
+            continue
+        }
+        if at > 0 && is_punct(source, tokens[at - 1], ".") { continue }
+        if at + 1 < tokens.len() && is_punct(source, tokens[at + 1], ":") { continue }
+        if is_shorthand_field(source, tokens, at) {
+            scan.bindings[target].safe = false
+            continue
+        }
+        if at > 0 &&
+            (is_word(source, tokens[at - 1], "as") ||
+                is_punct(source, tokens[at - 1], "<") ||
+                is_punct(source, tokens[at - 1], ">"))
+        {
+            scan.bindings[target].safe = false
+            continue
+        }
+        references.push(Reference { token: at, binding: target })
+    }
+
+    let renamed: u64 = 0
+    for i in 0..scan.bindings.len() {
+        let binding = scan.bindings[i]
+        let keep = contains_str(preserve, binding.name) || !binding.safe
+        if keep {
+            skipped += 1
+            continue
+        }
+        let (name, next_serial) = candidate_name(
+            seed,
+            serial,
+            occupied.view_of(),
+            .Mixed,
+            .Local,
+            .Alphanumeric,
+        )
+        serial = next_serial
+        occupied.push(name.clone())
+        push_edit(mut edits, source, tokens, binding.name_token, name)
+        for reference in references {
+            if reference.binding == i {
+                push_edit(mut edits, source, tokens, reference.token, name)
+            }
+        }
+        renamed += 1
+    }
+    (renamed, skipped, serial, true)
+}
+
+priv fn semantic_symbol_kind_name(kind: AstSymbolKind) -> str {
+    match kind {
+        .Function => "Function"
+        .Type => "Type"
+        .Constant => "Constant"
+        .Global => "Global"
+        .Field => "Field"
+        .Variant => "Variant"
+        .Generic => "Generic"
+        .Parameter => "Parameter"
+        .Local => "Local"
+        .Pattern => "Pattern"
+    }
+}
+
+priv fn rename_with_semantics(
+    source: str,
+    preserve: [str],
+    mut names: NameAllocator,
+    rename_private_functions: bool,
+) -> (str, u64, u64, u64, str) fails { FrontendError } {
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let edits: Vec<Edit> = []
+    let mapping: str = "blood-obf symbol mapping v1\n# symbol_id\tkind\toriginal\tobfuscated\tdeclaration_byte\n"
+    let renamed: u64 = 0
+    let skipped: u64 = 0
+    let functions: u64 = 0
+    for node in ast.nodes {
+        if node.kind is .Function { functions += 1 }
+    }
+    for symbol in model.symbols {
+        let local_symbol = symbol.kind is .Local || symbol.kind is .Parameter ||
+            symbol.kind is .Pattern || symbol.kind is .Generic
+        let private_function = rename_private_functions &&
+            symbol.kind is .Function && symbol.visibility is .Private &&
+            semantic_function_has_reference(ast, model, symbol)
+        let private_global = rename_private_functions &&
+            (symbol.kind is .Type || symbol.kind is .Constant) &&
+            symbol.visibility is .Private
+        let private_member = rename_private_functions &&
+            (symbol.kind is .Field || symbol.kind is .Variant)
+        if !local_symbol && !private_function && !private_global && !private_member
+        { continue }
+        if contains_str(preserve, symbol.name) ||
+            !semantic_symbol_is_safe_to_rename(source, ast, model, symbol)
+        {
+            skipped += 1
+            continue
+        }
+        let declaration_parent = ast.nodes[symbol.declaration].parent
+        let category = if symbol.kind is .Type {
+            NameCategory.Type
+        } else if private_function || private_global || private_member {
+            NameCategory.Function
+        } else if symbol.kind is .Parameter && declaration_parent < ast.nodes.len() &&
+            ast.nodes[declaration_parent].kind is .Closure
+        {
+            NameCategory.Closure
+        } else if symbol.kind is .Parameter || symbol.kind is .Generic {
+            NameCategory.Parameter
+        } else {
+            NameCategory.Local
+        }
+        let name = fresh_name(mut names, category)
+        let replacement = if symbol.pattern_field != "" {
+            "${symbol.pattern_field}: ${name}"
+        } else {
+            name.clone()
+        }
+        edits.push(Edit { lo: symbol.span.lo, hi: symbol.span.hi, text: replacement })
+        for reference in model.references {
+            if reference.symbol == symbol.id {
+                edits.push(Edit {
+                    lo: reference.span.lo,
+                    hi: reference.span.hi,
+                    text: name.clone(),
+                })
+            }
+        }
+        if symbol.kind is .Function {
+            for token_index in 0..ast.tokens.len() {
+                if !semantic_function_call_token_matches(ast, model, symbol, token_index) {
+                    continue
+                }
+                let reference = ast.tokens[token_index]
+                edits.push(Edit {
+                    lo: reference.lo,
+                    hi: reference.hi,
+                    text: name.clone(),
+                })
+            }
+        }
+        if symbol.kind is .Generic {
+            let function = ast_enclosing_function(ast, symbol.declaration)
+            for token_index in 0..ast.tokens.len() {
+                let token = ast.tokens[token_index]
+                if !semantic_generic_type_token_is_reference(
+                    ast, function, token_index, symbol.name,
+                )
+                { continue }
+                let already_edited = false
+                for reference in model.references {
+                    if reference.symbol == symbol.id && reference.span.lo == token.lo &&
+                        reference.span.hi == token.hi
+                    { already_edited = true; break }
+                }
+                if !already_edited {
+                    edits.push(Edit { lo: token.lo, hi: token.hi, text: name.clone() })
+                }
+            }
+        }
+        mapping.push("${symbol.id}\t${semantic_symbol_kind_name(symbol.kind)}\t${symbol.name}\t${name}\t${symbol.span.lo}\n")
+        renamed += 1
+    }
+    (apply_edits(source, move edits)?, renamed, skipped, functions, mapping)
+}

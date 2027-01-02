@@ -1,0 +1,30 @@
+namespace fibrin
+
+priv fn semantic_token_is_modeled(
+    ast: Ast,
+    model: SemanticModel,
+    token: Token,
+) -> bool {
+    for symbol in model.symbols {
+        if symbol.span.lo == token.lo && symbol.span.hi == token.hi { return true }
+    }
+    for reference in model.references {
+        if reference.span.lo == token.lo && reference.span.hi == token.hi { return true }
+    }
+    false
+}
+
+priv fn semantic_symbol_has_reference(model: SemanticModel, symbol_id: u64) -> bool {
+    for reference in model.references {
+        if reference.symbol == symbol_id { return true }
+    }
+    false
+}
+
+priv fn semantic_node_has_reference(model: SemanticModel, node_id: u64) -> bool {
+    for reference in model.references {
+        if reference.node == node_id { return true }
+    }
+    false
+}
+

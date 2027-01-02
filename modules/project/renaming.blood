@@ -1,0 +1,269 @@
+namespace fibrin
+
+pub struct ProjectRenameResult {
+    pub sources: Vec<str>
+    pub mapping: str
+    pub renamed: u64
+}
+
+priv fn semantic_project_function_has_call_site(
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+) -> bool {
+    let r#namespace = ast_namespace_at(ast, symbol.span.lo)
+    for node_id in 0..ast.nodes.len() {
+        let node = ast.nodes[node_id]
+        if !(node.kind is .Name) || node.name != symbol.name ||
+            ast_namespace_at(ast, node.span.lo) != r#namespace ||
+            !ast_name_is_call_target(ast, node_id)
+        { continue }
+        let resolved: bool = false
+        for reference in model.references {
+            if reference.node != node_id { continue }
+            resolved = true
+            if reference.symbol == symbol.id { return true }
+        }
+        // Combined-project parsing can leave a cross-file same-namespace
+        // call unresolved. It is safe to treat that as this private function
+        // only when the name is not already bound to a different symbol.
+        if !resolved { return true }
+    }
+    false
+}
+
+priv fn semantic_project_symbol_is_safe(
+    source: str,
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+) -> bool {
+    let r#namespace = ast_namespace_at(ast, symbol.span.lo)
+    // Only unresolved occurrences in the declaration namespace can make
+    // this rename ambiguous. Identical unqualified words in other namespaces
+    // are unrelated and must not veto a safe same-namespace rename.
+    if symbol.kind is .Field || symbol.kind is .Variant {
+        let owner = ast.nodes[symbol.declaration].parent
+        if owner == std.u64.MAX || owner >= ast.nodes.len() ||
+            !(ast.nodes[owner].visibility is .Private) ||
+            (symbol.kind is .Field && !(ast.nodes[owner].kind is .Struct)) ||
+            (symbol.kind is .Variant && !(ast.nodes[owner].kind is .Enum))
+        { return false }
+    } else if (symbol.kind is .Function || symbol.kind is .Type ||
+        symbol.kind is .Constant) && symbol.visibility is .Private {
+        ()
+    } else {
+        return false
+    }
+    for token in ast.tokens {
+        if ast_namespace_at(ast, token.lo) != r#namespace { continue }
+        if token.kind is .Word && token_text(source, token) == symbol.name &&
+            !semantic_token_is_modeled(ast, model, token)
+        {
+            let call_site: bool = false
+            for node_id in 0..ast.nodes.len() {
+                let node = ast.nodes[node_id]
+                if node.kind is .Name && node.span.lo == token.lo &&
+                    node.span.hi == token.hi && ast_name_is_call_target(ast, node_id)
+                { call_site = true; break }
+            }
+            if !call_site { return false }
+        }
+        if token.kind is .String && token.interpolated {
+            for node_id in 0..ast.nodes.len() {
+                let embedded = ast.nodes[node_id]
+                if embedded.span.lo < token.lo || embedded.span.hi > token.hi { continue }
+                if embedded.kind is .Name && embedded.name == symbol.name &&
+                    !semantic_node_has_reference(model, node_id)
+                { return false }
+                if embedded.kind is .Opaque &&
+                    source[embedded.span.lo..embedded.span.hi].contains(symbol.name)
+                { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn project_file_for_offset(
+    sources: Vec<str>,
+    bases: Vec<u64>,
+    offset: u64,
+) -> u64 {
+    for file in 0..sources.len() {
+        if offset >= bases[file] && offset < bases[file] + sources[file].len() {
+            return file
+        }
+    }
+    std.u64.MAX
+}
+
+pub fn rename_project_private_sources(
+    sources: Vec<str>,
+    paths: Vec<str>,
+    seed: u64,
+    preserve: [str],
+    strategy: NameStrategy,
+    character_set: NameCharacterSet,
+) -> ProjectRenameResult fails { FrontendError } {
+    if sources.len() != paths.len() {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: 0,
+            message: "project source and path counts do not match",
+        }
+    }
+    if sources.len() == 0 {
+        return ProjectRenameResult { sources: sources.clone(), mapping: "", renamed: 0u64 }
+    }
+
+    // Analyze all project files as one namespace-aware source unit. This gives
+    // the resolver declaration identity across files, so private types,
+    // constants, fields, and enum variants are treated as carefully as calls.
+    let combined: str = ""
+    let bases: Vec<u64> = []
+    for source in sources {
+        bases.push(combined.len())
+        combined.push(source)
+        combined.push("\n")
+    }
+    let ast = parse_ast(combined.clone())?
+    let model = analyze_ast(ast)
+    let names = name_allocator(ast, seed, strategy, character_set)
+    for token in ast.tokens {
+        if token.kind is .Word {
+            names.occupied.push(token_text(combined, token).to_owned())
+        }
+    }
+    let edits: Vec<Vec<Edit>> = []
+    for _ in 0..sources.len() { edits.push([]) }
+    let mapping: str = "blood-obf project symbol mapping v1\n# path\tsymbol_id\tkind\toriginal\tobfuscated\tdeclaration_byte\n"
+    let renamed: u64 = 0u64
+
+    for symbol in model.symbols {
+        let private_function = symbol.kind is .Function &&
+            symbol.visibility is .Private &&
+            semantic_project_function_has_call_site(ast, model, symbol)
+        let private_global = (symbol.kind is .Type || symbol.kind is .Constant) &&
+            symbol.visibility is .Private
+        let private_member = symbol.kind is .Field || symbol.kind is .Variant
+        if !private_function && !private_global && !private_member { continue }
+        if contains_str(preserve, symbol.name) ||
+            !semantic_project_symbol_is_safe(combined, ast, model, symbol)
+        { continue }
+
+        let r#namespace = ast_namespace_at(ast, symbol.span.lo)
+        let owner = if private_member { ast.nodes[symbol.declaration].parent } else { std.u64.MAX }
+        let ambiguous = false
+        for candidate in model.symbols {
+            if candidate.id == symbol.id || candidate.kind != symbol.kind ||
+                candidate.name != symbol.name ||
+                ast_namespace_at(ast, candidate.span.lo) != r#namespace
+            { continue }
+            let candidate_owner = if private_member {
+                ast.nodes[candidate.declaration].parent
+            } else { std.u64.MAX }
+            if !private_member || candidate_owner == owner { ambiguous = true }
+        }
+        if ambiguous { continue }
+
+        let declaration_file = project_file_for_offset(sources, bases, symbol.span.lo)
+        if declaration_file == std.u64.MAX { continue }
+        let category = if symbol.kind is .Type { NameCategory.Type } else { NameCategory.Function }
+        let new_name = fresh_name(mut names, category)
+        edits[declaration_file].push(Edit {
+            lo: symbol.span.lo - bases[declaration_file],
+            hi: symbol.span.hi - bases[declaration_file],
+            text: new_name.clone(),
+        })
+        for reference in model.references {
+            if reference.symbol != symbol.id { continue }
+            let reference_file = project_file_for_offset(sources, bases, reference.span.lo)
+            if reference_file == std.u64.MAX { continue }
+            edits[reference_file].push(Edit {
+                lo: reference.span.lo - bases[reference_file],
+                hi: reference.span.hi - bases[reference_file],
+                text: new_name.clone(),
+            })
+        }
+        // Preserve unresolved same-namespace call sites that the combined AST
+        // did not bind. Do not rewrite a call already resolved to a local or
+        // another declaration with the same spelling.
+        if symbol.kind is .Function {
+            for node_id in 0..ast.nodes.len() {
+                let node = ast.nodes[node_id]
+                if !(node.kind is .Name) || node.name != symbol.name ||
+                    ast_namespace_at(ast, node.span.lo) != r#namespace ||
+                    !ast_name_is_call_target(ast, node_id)
+                { continue }
+                let has_reference: bool = false
+                for reference in model.references {
+                    if reference.node == node_id { has_reference = true; break }
+                }
+                if has_reference { continue }
+                let reference_file = project_file_for_offset(sources, bases, node.span.lo)
+                if reference_file == std.u64.MAX { continue }
+                edits[reference_file].push(Edit {
+                    lo: node.span.lo - bases[reference_file],
+                    hi: node.span.hi - bases[reference_file],
+                    text: new_name.clone(),
+                })
+            }
+        }
+        mapping.push("${paths[declaration_file]}\t${symbol.id}\t${symbol.kind}\t${symbol.name}\t${new_name}\t${symbol.span.lo - bases[declaration_file]}\n")
+        renamed += 1u64
+    }
+
+    let output = sources.clone()
+    for file in 0..output.len() {
+        if edits[file].len() > 0 {
+            output[file] = apply_edits(sources[file], edits[file].clone())?
+        }
+    }
+    ProjectRenameResult { sources: output, mapping, renamed }
+}
+
+pub fn eliminate_project_dead_private_constants(sources: Vec<str>) -> Vec<str> fails { FrontendError } {
+    if sources.len() == 0u64 { return sources.clone() }
+    let combined: str = ""
+    let bases: Vec<u64> = []
+    for source in sources {
+        bases.push(combined.len())
+        combined.push(source)
+        combined.push("\n")
+    }
+    let ast = parse_ast(combined.clone())?
+    let model = analyze_ast(ast)
+    let edits: Vec<Vec<Edit>> = []
+    for _ in 0..sources.len() { edits.push([]) }
+    for symbol in model.symbols {
+        if !(symbol.kind is .Constant) || !(symbol.visibility is .Private) ||
+            semantic_symbol_has_reference(model, symbol.id) ||
+            !semantic_project_symbol_is_safe(combined, ast, model, symbol)
+        { continue }
+        let file = project_file_for_offset(sources, bases, symbol.span.lo)
+        if file == std.u64.MAX { continue }
+        let declaration = ast.nodes[symbol.declaration]
+        let lo = declaration.span.lo
+        let hi = declaration.span.hi
+        let file_base = bases[file]
+        let file_end = file_base + sources[file].len()
+        let remove_hi = if hi < file_end && combined.byte(hi) == '\r' &&
+            hi + 1u64 < file_end && combined.byte(hi + 1u64) == '\n'
+        { hi + 2u64 }
+        else if hi < file_end && combined.byte(hi) == '\n' { hi + 1u64 }
+        else { hi }
+        edits[file].push(Edit {
+            lo: lo - file_base,
+            hi: remove_hi - file_base,
+            text: "",
+        })
+    }
+    let output = sources.clone()
+    for file in 0..output.len() {
+        if edits[file].len() > 0 {
+            output[file] = apply_edits(sources[file], edits[file].clone())?
+        }
+    }
+    output
+}

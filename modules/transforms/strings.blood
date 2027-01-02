@@ -1,0 +1,827 @@
+namespace fibrin
+
+priv fn hex_digit_value(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10u32 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10u32 }
+    else { std.u32.MAX }
+}
+
+priv fn append_scalar(mut bytes: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        bytes.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        bytes.push((0xC0u32 + cp / 64u32).to_u8())
+        bytes.push((0x80u32 + cp % 64u32).to_u8())
+    } else if cp < 0x10000u32 {
+        bytes.push((0xE0u32 + cp / 4096u32).to_u8())
+        bytes.push((0x80u32 + (cp / 64u32) % 64u32).to_u8())
+        bytes.push((0x80u32 + cp % 64u32).to_u8())
+    } else {
+        bytes.push((0xF0u32 + cp / 262144u32).to_u8())
+        bytes.push((0x80u32 + (cp / 4096u32) % 64u32).to_u8())
+        bytes.push((0x80u32 + (cp / 64u32) % 64u32).to_u8())
+        bytes.push((0x80u32 + cp % 64u32).to_u8())
+    }
+}
+
+priv fn decode_string_token(source: str, token: Token) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = []
+    let lo = token.lo
+    let hi = token.hi
+    if lo >= hi { return .None }
+    let raw = source.byte(lo) == 'r'
+    let content_lo: u64 = 0
+    let content_hi: u64 = 0
+    if raw {
+        let quote = lo + 1
+        while quote < hi && source.byte(quote) == '#' { quote += 1 }
+        if quote >= hi || source.byte(quote) != '"' { return .None }
+        if quote + 2 < hi && source.byte(quote + 1) == '"' && source.byte(quote + 2) == '"' {
+            return .None
+        }
+        let hashes = quote - lo - 1
+        if hi < quote + 2 + hashes { return .None }
+        content_lo = quote + 1
+        content_hi = hi - hashes - 1
+        for at in content_lo..content_hi { bytes.push(source.byte(at)) }
+        return .Some(bytes)
+    }
+    if source.byte(lo) != '"' || hi - lo < 2 { return .None }
+    if hi - lo >= 3 && source.byte(lo + 1) == '"' && source.byte(lo + 2) == '"' {
+        return .None
+    }
+    content_lo = lo + 1
+    content_hi = hi - 1
+    let at = content_lo
+    while at < content_hi {
+        let b = source.byte(at)
+        if b != '\\' {
+            bytes.push(b)
+            at += 1
+            continue
+        }
+        at += 1
+        if at >= content_hi { return .None }
+        let escaped = source.byte(at)
+        if escaped == 'n' { bytes.push('\n') }
+        else if escaped == 'r' { bytes.push('\r') }
+        else if escaped == 't' { bytes.push('\t') }
+        else if escaped == '0' { bytes.push(0u8) }
+        else if escaped == '\\' { bytes.push('\\') }
+        else if escaped == '"' { bytes.push('"') }
+        else if escaped == '\'' { bytes.push('\'') }
+        else if escaped == 'x' {
+            if at + 2 >= content_hi { return .None }
+            let high = hex_digit_value(source.byte(at + 1))
+            let low = hex_digit_value(source.byte(at + 2))
+            if high == std.u32.MAX || low == std.u32.MAX { return .None }
+            let value = high * 16u32 + low
+            if value > 127u32 { return .None }
+            bytes.push(value.to_u8())
+            at += 2
+        } else if escaped == 'u' {
+            if at + 1 >= content_hi || source.byte(at + 1) != '{' { return .None }
+            let scan = at + 2
+            let cp: u32 = 0
+            let digits: u64 = 0
+            while scan < content_hi && source.byte(scan) != '}' {
+                let value = hex_digit_value(source.byte(scan))
+                if value == std.u32.MAX || cp > 0x10FFFFu32 / 16u32 { return .None }
+                cp = cp * 16u32 + value
+                digits += 1
+                scan += 1
+            }
+            if scan >= content_hi || digits == 0 || cp > 0x10FFFFu32 ||
+                (cp >= 0xD800u32 && cp <= 0xDFFFu32)
+            {
+                return .None
+            }
+            append_scalar(mut bytes, cp)
+            at = scan
+        } else {
+            return .None
+        }
+        at += 1
+    }
+    .Some(bytes)
+}
+
+priv fn match_body_open(source: str, lexed: Lexed, match_at: u64, limit: u64) -> Option<u64> {
+    let tokens = lexed.tokens.view_of()
+    let i = match_at + 1
+    while i < limit {
+        let text = token_text(source, tokens[i])
+        if text == "{" { return .Some(i) }
+        if text == "(" || text == "[" {
+            let close = lexed.pairs[i]
+            if close == std.u64.MAX || close >= limit { return .None }
+            i = close + 1
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn string_is_match_pattern(
+    source: str,
+    lexed: Lexed,
+    fn_region: FunctionRegion,
+    string_at: u64,
+) -> bool {
+    let tokens = lexed.tokens.view_of()
+    for m in fn_region.body_open + 1..string_at {
+        if !is_word(source, tokens[m], "match") { continue }
+        let open_opt = match_body_open(source, lexed, m, fn_region.body_close)
+        if open_opt is .None { continue }
+        let open = open_opt.unwrap_or(0)
+        let close = lexed.pairs[open]
+        if string_at <= open || string_at >= close { continue }
+        let scan = string_at + 1
+        while scan < close {
+            if is_punct(source, tokens[scan], "=>") { return true }
+            if is_punct(source, tokens[scan], ",") { break }
+            if tokens[scan].kind is .Punctuation &&
+                delimiter_open(token_text(source, tokens[scan]))
+            {
+                let nested_close = lexed.pairs[scan]
+                if nested_close != std.u64.MAX { scan = nested_close + 1; continue }
+            }
+            scan += 1
+        }
+    }
+    false
+}
+
+priv fn utf8_scalar(bytes: [u8], at: u64) -> (u32, u64) {
+    let first = bytes[at].to_u32()
+    if first < 0x80u32 { return (first, 1u64) }
+    if first < 0xE0u32 {
+        let second = bytes[at + 1u64].to_u32()
+        return (((first & 0x1Fu32) << 6u32) | (second & 0x3Fu32), 2u64)
+    }
+    if first < 0xF0u32 {
+        let second = bytes[at + 1u64].to_u32()
+        let third = bytes[at + 2u64].to_u32()
+        return (
+            ((first & 0x0Fu32) << 12u32) |
+                ((second & 0x3Fu32) << 6u32) |
+                (third & 0x3Fu32),
+            3u64,
+        )
+    }
+    let second = bytes[at + 1u64].to_u32()
+    let third = bytes[at + 2u64].to_u32()
+    let fourth = bytes[at + 3u64].to_u32()
+    (
+        ((first & 0x07u32) << 18u32) |
+            ((second & 0x3Fu32) << 12u32) |
+            ((third & 0x3Fu32) << 6u32) |
+            (fourth & 0x3Fu32),
+        4u64,
+    )
+}
+
+// The transform-time implementation and emitted runtime implementation use
+// the same ChaCha20 block function. Arithmetic wraps exactly as required by
+// RFC 8439; ordinary Blood arithmetic remains checked everywhere else.
+@overflow(wrap)
+priv fn chacha20_quarter_round(mut state: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {
+    state[a] = state[a] + state[b]
+    state[d] = state[d] ^ state[a]
+    state[d] = (state[d] << 16u32) | (state[d] >> 16u32)
+    state[c] = state[c] + state[d]
+    state[b] = state[b] ^ state[c]
+    state[b] = (state[b] << 12u32) | (state[b] >> 20u32)
+    state[a] = state[a] + state[b]
+    state[d] = state[d] ^ state[a]
+    state[d] = (state[d] << 8u32) | (state[d] >> 24u32)
+    state[c] = state[c] + state[d]
+    state[b] = state[b] ^ state[c]
+    state[b] = (state[b] << 7u32) | (state[b] >> 25u32)
+}
+
+@overflow(wrap)
+priv fn chacha20_block(key: [u32], nonce: [u32], counter: u32) -> Vec<u32> {
+    let initial: Vec<u32> = []
+    initial.push(0x61707865u32)
+    initial.push(0x3320646eu32)
+    initial.push(0x79622d32u32)
+    initial.push(0x6b206574u32)
+    for i in 0..8u64 { initial.push(key[i]) }
+    initial.push(counter)
+    initial.push(nonce[0])
+    initial.push(nonce[1])
+    initial.push(nonce[2])
+    let working: Vec<u32> = initial.clone()
+    for _round in 0..10u64 {
+        chacha20_quarter_round(mut working, 0u64, 4u64, 8u64, 12u64)
+        chacha20_quarter_round(mut working, 1u64, 5u64, 9u64, 13u64)
+        chacha20_quarter_round(mut working, 2u64, 6u64, 10u64, 14u64)
+        chacha20_quarter_round(mut working, 3u64, 7u64, 11u64, 15u64)
+        chacha20_quarter_round(mut working, 0u64, 5u64, 10u64, 15u64)
+        chacha20_quarter_round(mut working, 1u64, 6u64, 11u64, 12u64)
+        chacha20_quarter_round(mut working, 2u64, 7u64, 8u64, 13u64)
+        chacha20_quarter_round(mut working, 3u64, 4u64, 9u64, 14u64)
+    }
+    for i in 0..16u64 { working[i] = working[i] + initial[i] }
+    working
+}
+
+@overflow(wrap)
+priv fn chacha20_xor(input: [u8], key: [u32], nonce: [u32]) -> Vec<u8> {
+    let output: Vec<u8> = []
+    let counter: u32 = 1u32
+    let offset: u64 = 0u64
+    while offset < input.len() {
+        let block = chacha20_block(key, nonce, counter)
+        for i in 0..64u64 {
+            let position = offset + i
+            if position >= input.len() { break }
+            let word = block[i / 4u64]
+            let shift = ((i % 4u64) * 8u64).to_u32()
+            let mask = ((word >> shift) & 255u32).to_u8()
+            output.push(input[position] ^ mask)
+        }
+        offset += 64u64
+        counter += 1u32
+    }
+    output
+}
+
+// Two Murmur3 fmix32 avalanches cross-mix the low and high halves of the
+// 64-bit input. Unlike folding by XOR, this preserves both halves as
+// independent inputs to the two output words. Products stay within u64.
+priv fn chacha_seed_mix(value: u64) -> u64 {
+    let mask: u64 = 0xffffffffu64
+    let low_part: u64 = value & mask
+    let high_part: u64 = (value >> 32u64) & mask
+    let low_cross: u64 = (high_part * 0x9e3779b9u64) & mask
+    let high_cross: u64 = (low_part * 0x85ebca6bu64) & mask
+    let low_input: u64 = low_part ^ low_cross ^ 0x9e3779b9u64
+    let high_input: u64 = high_part ^ high_cross ^ 0x85ebca6bu64
+
+    let low1: u64 = low_input ^ (low_input >> 16u64)
+    let low2: u64 = (low1 * 0x85ebca6bu64) & mask
+    let low3: u64 = low2 ^ (low2 >> 13u64)
+    let low4: u64 = (low3 * 0xc2b2ae35u64) & mask
+    let low: u64 = low4 ^ (low4 >> 16u64)
+
+    let high1: u64 = high_input ^ (high_input >> 16u64)
+    let high2: u64 = (high1 * 0x85ebca6bu64) & mask
+    let high3: u64 = high2 ^ (high2 >> 13u64)
+    let high4: u64 = (high3 * 0xc2b2ae35u64) & mask
+    let high: u64 = high4 ^ (high4 >> 16u64)
+    return high << 32u64 | low
+}
+
+@overflow(wrap)
+pub fn reproducible_string_key(seed: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    let material = seed ^ 0x535452494e475631u64 ^ 0xa0761d6478bd642fu64
+    for index in 0..4u64 {
+        let word = chacha_seed_mix(
+            material ^ (0x1e3779b97f4a7c15u64 * (index + 1u64)),
+        )
+        key.push((word & 255u64).to_u8())
+        key.push(((word >> 8u64) & 255u64).to_u8())
+        key.push(((word >> 16u64) & 255u64).to_u8())
+        key.push(((word >> 24u64) & 255u64).to_u8())
+        key.push(((word >> 32u64) & 255u64).to_u8())
+        key.push(((word >> 40u64) & 255u64).to_u8())
+        key.push(((word >> 48u64) & 255u64).to_u8())
+        key.push(((word >> 56u64) & 255u64).to_u8())
+    }
+    key
+}
+
+priv fn string_aead_nonce(source_position: u64, segment: u64) -> Vec<u8> {
+    let nonce: Vec<u8> = []
+    for index in 0..8u64 {
+        nonce.push(((source_position >> (index * 8u64)) & 255u64).to_u8())
+    }
+    for index in 0..4u64 {
+        nonce.push(((segment >> (index * 8u64)) & 255u64).to_u8())
+    }
+    nonce
+}
+
+priv fn string_aead_aad(nonce: [u8]) -> Vec<u8> {
+    let aad: Vec<u8> = []
+    let domain = "Fibrin authenticated string v1"
+    for index in 0..domain.len() { aad.push(domain.byte(index)) }
+    for byte in nonce { aad.push(byte) }
+    aad
+}
+
+priv fn aesgcm_seal_string(
+    bytes: [u8],
+    key: [u8],
+    source_position: u64,
+    segment: u64,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) fails { FrontendError } {
+    if key.len() != 32u64 {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: source_position,
+            message: "string protection requires a 256-bit build key",
+        }
+    }
+    let nonce = string_aead_nonce(source_position, segment)
+    let aad = string_aead_aad(nonce.view_of())
+    let cipher = try {
+        std.crypto.AesGcmKey.new(key)?
+    } catch {
+        std.crypto.AeadError.InvalidKeyLength => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: source_position,
+                message: "Blood rejected the string-protection key length",
+            }
+        }
+        std.crypto.AeadError.BadTag => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: source_position,
+                message: "Blood rejected the string-protection key",
+            }
+        }
+        std.crypto.AeadError.InvalidNonceLength => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: source_position,
+                message: "Blood rejected the string-protection nonce",
+            }
+        }
+        std.crypto.AeadError.InputTooLong => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: source_position,
+                message: "Blood rejected string-protection input size",
+            }
+        }
+    }
+    let sealed_buffer = std.bytes.Bytes.new()
+    let sealed_ok = try {
+        cipher.seal(nonce.view_of(), aad.view_of(), bytes, mut sealed_buffer)?
+        true
+    } catch {
+        std.crypto.AeadError.BadTag => false
+        std.crypto.AeadError.InvalidKeyLength => false
+        std.crypto.AeadError.InvalidNonceLength => false
+        std.crypto.AeadError.InputTooLong => false
+    }
+    std.crypto.AesGcmKey.wipe(mut cipher)
+    if !sealed_ok {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: source_position,
+            message: "AES-GCM could not seal a protected string",
+        }
+    }
+    (std.bytes.Bytes.into_vec(sealed_buffer), nonce, aad)
+}
+
+priv fn aesgcm_encoded_call_text(
+    bytes: [u8],
+    key: [u8],
+    source_position: u64,
+    segment: u64,
+    decoder_name: str,
+) -> str fails { FrontendError } {
+    let (sealed, nonce, aad) =
+        aesgcm_seal_string(bytes, key, source_position, segment)?
+    let output = decoder_name.clone()
+    output.push("([")
+    for index in 0..sealed.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${sealed[index]}u8")
+    }
+    output.push("], [")
+    for index in 0..nonce.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${nonce[index]}u8")
+    }
+    output.push("], [")
+    for index in 0..aad.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${aad[index]}u8")
+    }
+    output.push("])")
+    output
+}
+
+priv fn ast_aesgcm_string_decoder(
+    mut ast: Ast,
+    original_id: u64,
+    bytes: [u8],
+    key: [u8],
+    source_position: u64,
+    segment: u64,
+    decoder_name: str,
+) -> u64 fails { FrontendError } {
+    let (sealed, nonce, aad) =
+        aesgcm_seal_string(bytes, key, source_position, segment)?
+    let sealed_items: Vec<u64> = []
+    for byte in sealed {
+        sealed_items.push(ast_add_generated_leaf(mut ast, .Number, "${byte}u8"))
+    }
+    let sealed_node = ast_add_generated(mut ast, .List, "", "", move sealed_items)
+    let nonce_items: Vec<u64> = []
+    for byte in nonce {
+        nonce_items.push(ast_add_generated_leaf(mut ast, .Number, "${byte}u8"))
+    }
+    let nonce_node = ast_add_generated(mut ast, .List, "", "", move nonce_items)
+    let aad_items: Vec<u64> = []
+    for byte in aad {
+        aad_items.push(ast_add_generated_leaf(mut ast, .Number, "${byte}u8"))
+    }
+    let aad_node = ast_add_generated(mut ast, .List, "", "", move aad_items)
+    let callee = ast_add_generated_leaf(mut ast, .Name, decoder_name)
+    let call = ast_add_generated(
+        mut ast,
+        .Call,
+        "",
+        "",
+        [callee, sealed_node, nonce_node, aad_node],
+    )
+    ast_replace_node(mut ast, original_id, call)
+    call
+}
+
+priv fn aesgcm_runtime_source(
+    decoder_name: str,
+    raw_decoder_name: str,
+    key: [u8],
+) -> str {
+    let output = ""
+    output.push("priv fn ${raw_decoder_name}(sealed: [u8], nonce: [u8], aad: [u8]) -> str fails { std.crypto.AeadError, std.Malformed } {\n")
+    output.push("    let key: Vec<u8> = [")
+    for index in 0..key.len() {
+        if index > 0u64 { output.push(", ") }
+        output.push("${key[index]}u8")
+    }
+    output.push("]\n")
+    output.push("    let cipher = std.crypto.AesGcmKey.new(key.view_of())?\n")
+    output.push("    let plaintext = std.bytes.Bytes.new()\n")
+    output.push("    let authenticated = try {\n")
+    output.push("        cipher.open(nonce, aad, sealed, mut plaintext)?\n        true\n")
+    output.push("    } catch {\n")
+    output.push("        std.crypto.AeadError.BadTag => false\n")
+    output.push("        std.crypto.AeadError.InvalidKeyLength => false\n")
+    output.push("        std.crypto.AeadError.InvalidNonceLength => false\n")
+    output.push("        std.crypto.AeadError.InputTooLong => false\n")
+    output.push("    }\n")
+    output.push("    std.crypto.AesGcmKey.wipe(mut cipher)\n")
+    output.push("    if !authenticated { fail std.crypto.AeadError.BadTag }\n")
+    output.push("    std.bytes.Bytes.to_str(plaintext)?\n}\n")
+    output.push("priv fn ${decoder_name}(sealed: [u8], nonce: [u8], aad: [u8]) -> str {\n")
+    output.push("    try { ${raw_decoder_name}(sealed, nonce, aad)? } catch {\n")
+    output.push("        std.crypto.AeadError.BadTag => { assert(false); \"\" }\n")
+    output.push("        std.crypto.AeadError.InvalidKeyLength => { assert(false); \"\" }\n")
+    output.push("        std.crypto.AeadError.InvalidNonceLength => { assert(false); \"\" }\n")
+    output.push("        std.crypto.AeadError.InputTooLong => { assert(false); \"\" }\n")
+    output.push("        std.Malformed { .. } => { assert(false); \"\" }\n")
+    output.push("    }\n}\n")
+    output
+}
+
+// Decode a static fragment of an interpolated string using the same escape
+// rules as ordinary Blood string literals. Dollar escaping is applied after
+// escape decoding: `$$` in Blood source becomes one literal `$`.
+priv fn decode_interpolation_static_segment(
+    source: str,
+    lo: u64,
+    hi: u64,
+) -> Option<Vec<u8>> {
+    if hi < lo || hi > source.len() { return .None }
+    if hi == lo { return .Some([]) }
+    let wrapped = "\"${source[lo..hi]}\""
+    let lexed = try { lex(wrapped)? } catch {
+        FrontendError { .. } => return .None
+    }
+    if lexed.tokens.len() != 1u64 || !(lexed.tokens[0].kind is .String) {
+        return .None
+    }
+    let decoded = decode_string_token(wrapped, lexed.tokens[0])
+    if decoded is .None { return .None }
+    let raw_bytes = decoded.unwrap_or([])
+    let output: Vec<u8> = []
+    let at: u64 = 0
+    while at < raw_bytes.len() {
+        if raw_bytes[at] == '$' && at + 1u64 < raw_bytes.len() &&
+            raw_bytes[at + 1u64] == '$'
+        {
+            output.push('$')
+            at += 2u64
+        } else {
+            output.push(raw_bytes[at])
+            at += 1u64
+        }
+    }
+    .Some(output)
+}
+
+priv fn interpolation_child_is_escaped_reference(
+    source: str,
+    child: AstNode,
+    cursor: u64,
+) -> bool {
+    if child.span.lo <= cursor { return false }
+
+    // Braced interpolation can contain any expression node. Walk back over
+    // whitespace and recognize the `$${...}` form before looking for names.
+    let at = child.span.lo
+    while at > cursor &&
+        (source.byte(at - 1u64) == ' ' || source.byte(at - 1u64) == '\t' ||
+            source.byte(at - 1u64) == '\r' || source.byte(at - 1u64) == '\n')
+    {
+        at -= 1u64
+    }
+    if at >= cursor + 2u64 && source.byte(at - 1u64) == '{' &&
+        source.byte(at - 2u64) == '$'
+    {
+        let first_dollar = at - 2u64
+        let dollar_count: u64 = 1u64
+        while first_dollar > cursor && source.byte(first_dollar - 1u64) == '$' {
+            first_dollar -= 1u64
+            dollar_count += 1u64
+        }
+        return dollar_count >= 2u64 && dollar_count % 2u64 == 0u64
+    }
+
+    // Simple `$name` interpolation has the same pair-escaping rule. An odd
+    // run leaves its final dollar active (`$$$name` => `$` + interpolation).
+    if !(child.kind is .Name) || child.span.lo <= cursor { return false }
+    let first_dollar = child.span.lo
+    let dollar_count: u64 = 0u64
+    while first_dollar > cursor && source.byte(first_dollar - 1u64) == '$' {
+        first_dollar -= 1u64
+        dollar_count += 1u64
+    }
+    dollar_count >= 2u64 && dollar_count % 2u64 == 0u64
+}
+
+priv fn interpolation_marker(
+    source: str,
+    child: AstNode,
+    cursor: u64,
+    content_hi: u64,
+) -> Option<(u64, u64)> {
+    let scan = child.span.lo
+    let after_open = scan
+    while after_open > cursor &&
+        (source.byte(after_open - 1u64) == ' ' || source.byte(after_open - 1u64) == '\t' ||
+            source.byte(after_open - 1u64) == '\r' || source.byte(after_open - 1u64) == '\n')
+    {
+        after_open -= 1u64
+    }
+    if after_open >= cursor + 2u64 && source.byte(after_open - 1u64) == '{' &&
+        source.byte(after_open - 2u64) == '$'
+    {
+        let marker_lo = after_open - 2u64
+        let first_dollar = marker_lo
+        let dollar_count: u64 = 1u64
+        while first_dollar > cursor && source.byte(first_dollar - 1u64) == '$' {
+            first_dollar -= 1u64
+            dollar_count += 1u64
+        }
+        // Every pair is literal. Only an odd final dollar starts `${...}`.
+        if dollar_count % 2u64 == 0u64 { return .None }
+        let close = ast_interpolation_end(source, after_open, content_hi)
+        if close is .Some(close_at) { return .Some((marker_lo, close_at + 1u64)) }
+        return .None
+    }
+    if child.span.lo > cursor && source.byte(child.span.lo - 1u64) == '$' {
+        return .Some((child.span.lo - 1u64, child.span.hi))
+    }
+    .None
+}
+
+priv fn transform_interpolated_strings(
+    source: str,
+    key: [u8],
+    decoder_name: str,
+) -> (str, u64, u64, u64, Vec<str>) fails { FrontendError } {
+    let ast = parse_ast(source)?
+    let original_nodes = ast.nodes.len()
+    let edits: Vec<Edit> = []
+    let helper_namespaces: Vec<str> = []
+    let transformed: u64 = 0
+    let encoded_bytes: u64 = 0
+    let integrity_checks: u64 = 0
+    for node_id in 0..original_nodes {
+        let node = ast.nodes[node_id]
+        if !(node.kind is .String) || ast_enclosing_function(ast, node.parent) == std.u64.MAX {
+            continue
+        }
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { continue }
+        let token = ast.tokens[token_at.unwrap_or(0)]
+        if !token.interpolated || source.byte(token.lo) != '"' ||
+            token.hi <= token.lo + 1u64 ||
+            (token.lo + 2u64 < token.hi && source.byte(token.lo + 1u64) == '"' &&
+                source.byte(token.lo + 2u64) == '"')
+        { continue }
+        if token_at.unwrap_or(0) > 0u64 &&
+            is_word(source, ast.tokens[token_at.unwrap_or(0) - 1u64], "comptime")
+        { continue }
+
+        let content_lo = token.lo + 1u64
+        let content_hi = token.hi - 1u64
+        let marker_los: Vec<u64> = []
+        let marker_his: Vec<u64> = []
+        let cursor = content_lo
+        let valid: bool = true
+        for child_id in node.children {
+            let child = ast.nodes[child_id]
+            if interpolation_child_is_escaped_reference(source, child, cursor) {
+                continue
+            }
+            let marker = interpolation_marker(source, child, cursor, content_hi)
+            if marker is .None {
+                valid = false
+                break
+            }
+            let (marker_lo, marker_hi) = marker.unwrap_or((0u64, 0u64))
+            if marker_lo < cursor || marker_hi < marker_lo || marker_hi > content_hi {
+                valid = false
+                break
+            }
+            marker_los.push(marker_lo)
+            marker_his.push(marker_hi)
+            cursor = marker_hi
+        }
+        if !valid { continue }
+
+        let replacement = "\""
+        let cursor = content_lo
+        let encoded_any: bool = false
+        let checks_for_string: u64 = 0
+        let segment: u64 = 0u64
+        let function_namespace = ast_namespace_at(ast, node.span.lo)
+        if marker_los.len() == 0u64 {
+            let decoded_segment = decode_interpolation_static_segment(source, content_lo, content_hi)
+            if decoded_segment is .None { continue }
+            let plain = decoded_segment.unwrap_or([])
+            if plain.len() > 0u64 {
+                let call_text = aesgcm_encoded_call_text(
+                    plain.view_of(), key, token.lo, segment, decoder_name,
+                )?
+                replacement.push("$${")
+                replacement.push(call_text)
+                replacement.push("}")
+                encoded_bytes += plain.len()
+                checks_for_string += 1u64
+                encoded_any = true
+            }
+        }
+        for marker_index in 0..marker_los.len() {
+            let decoded_segment = decode_interpolation_static_segment(
+                source, cursor, marker_los[marker_index],
+            )
+            if decoded_segment is .None { valid = false; break }
+            let plain = decoded_segment.unwrap_or([])
+            if plain.len() > 0u64 {
+                let call_text = aesgcm_encoded_call_text(
+                    plain.view_of(), key, token.lo, segment, decoder_name,
+                )?
+                replacement.push("$${")
+                replacement.push(call_text)
+                replacement.push("}")
+                encoded_bytes += plain.len()
+                checks_for_string += 1u64
+                encoded_any = true
+            }
+            segment += 1u64
+            replacement.push(source[marker_los[marker_index]..marker_his[marker_index]])
+            cursor = marker_his[marker_index]
+        }
+        if !valid { continue }
+        if marker_los.len() > 0u64 {
+            let decoded_suffix = decode_interpolation_static_segment(source, cursor, content_hi)
+            if decoded_suffix is .None { continue }
+            let plain = decoded_suffix.unwrap_or([])
+            if plain.len() > 0u64 {
+                let call_text = aesgcm_encoded_call_text(
+                    plain.view_of(), key, token.lo, segment, decoder_name,
+                )?
+                replacement.push("$${")
+                replacement.push(call_text)
+                replacement.push("}")
+                encoded_bytes += plain.len()
+                checks_for_string += 1u64
+                encoded_any = true
+            }
+        }
+        replacement.push("\"")
+        if encoded_any {
+            edits.push(Edit { lo: token.lo, hi: token.hi, text: replacement })
+            transformed += 1u64
+            integrity_checks += checks_for_string
+            if !contains_str(helper_namespaces.view_of(), function_namespace) {
+                helper_namespaces.push(function_namespace.clone())
+            }
+        }
+    }
+    if edits.len() == 0u64 {
+        return (source.clone(), 0u64, 0u64, 0u64, helper_namespaces)
+    }
+    (
+        apply_edits(source, edits)?,
+        transformed,
+        encoded_bytes,
+        integrity_checks,
+        helper_namespaces,
+    )
+}
+
+priv fn transform_strings_with_key(
+    source: str,
+    key: [u8],
+    seed: u64,
+    aggressive: bool,
+    mut names: NameAllocator,
+) -> (str, u64, u64, u64) fails { FrontendError } {
+    let decoder_name = fresh_name(mut names, .Generated)
+    let raw_decoder_name = fresh_name(mut names, .Generated)
+    let (
+        interpolated_source,
+        interpolated_count,
+        interpolated_bytes,
+        interpolated_integrity_checks,
+        helper_namespaces,
+    ) =     transform_interpolated_strings(source, key, decoder_name)?
+    let ast = parse_ast(interpolated_source)?
+    let tokens = ast.tokens.view_of()
+    let original_nodes = ast.nodes.len()
+    let transformed: u64 = interpolated_count
+    let encoded_bytes: u64 = interpolated_bytes
+    let integrity_checks: u64 = interpolated_integrity_checks
+    let namespaces = helper_namespaces
+    for node_id in 0..original_nodes {
+        let node = ast.nodes[node_id]
+        if !(node.kind is .String) || ast_enclosing_function(ast, node.parent) == std.u64.MAX {
+            continue
+        }
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { continue }
+        let i = token_at.unwrap_or(0)
+        let token = tokens[i]
+        if token.interpolated || (i > 0 && is_word(interpolated_source, tokens[i - 1], "comptime")) ||
+            (i > 0 && tokens[i - 1].hi == token.lo && tokens[i - 1].kind is .Word)
+        {
+            continue
+        }
+        let decoded = decode_string_token(interpolated_source, token)
+        if decoded is .None { continue }
+        let plain = decoded.unwrap_or([])
+        if plain.len() == 0 { continue }
+        let function_namespace = ast_namespace_at(ast, node.span.lo)
+        let _replacement = ast_aesgcm_string_decoder(
+            mut ast,
+            node_id,
+            plain.view_of(),
+            key,
+            token.lo,
+            0u64,
+            decoder_name,
+        )?
+        transformed += 1u64
+        encoded_bytes += plain.len()
+        integrity_checks += 1u64
+        if !contains_str(namespaces.view_of(), function_namespace) {
+            namespaces.push(function_namespace.clone())
+        }
+    }
+    let output = ast_generate_source(ast, false)?
+    let runtime_source =
+        aesgcm_runtime_source(decoder_name, raw_decoder_name, key)
+    let (runtime_source, _, _, _, _) =
+        rename_with_semantics(runtime_source, [], mut names, false)?
+    let prefix: str = ""
+    for function_namespace in namespaces {
+        if function_namespace == "" {
+            prefix.push(runtime_source)
+        } else {
+            output.push("\nnamespace ${function_namespace}\n")
+            output.push(runtime_source)
+        }
+    }
+    if prefix != "" { output = "${prefix}\n${output}" }
+    let _ = validate_generated_source(output)?
+    (output, transformed, encoded_bytes, integrity_checks)
+}
+
+priv fn transform_strings(
+    source: str,
+    seed: u64,
+    aggressive: bool,
+    mut names: NameAllocator,
+) -> (str, u64, u64, u64) fails { FrontendError } {
+    let key = reproducible_string_key(seed)
+    transform_strings_with_key(
+        source, key.view_of(), seed, aggressive, mut names,
+    )?
+}

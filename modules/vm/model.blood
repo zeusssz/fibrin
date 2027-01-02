@@ -1,0 +1,31 @@
+namespace fibrin
+
+@derive(Copy)
+priv struct VmInstruction {
+    priv opcode: u64
+    priv a: u64
+    priv b: u64
+    priv c: u64
+}
+
+priv struct VmLoopContext {
+    priv continue_target: u64
+    priv result_register: u64
+    priv continue_patches: Vec<u64>
+    priv break_patches: Vec<u64>
+    priv state_registers: Vec<u64>
+}
+
+priv struct VmProgram {
+    priv instructions: Vec<VmInstruction>
+    priv symbol_registers: Vec<u64>
+    priv register_count: u64
+    priv reason: str
+    // The inline stack prevents recursive source calls from expanding forever.
+    // Acyclic private helper chains have no fixed depth or function-count cap.
+    priv inline_stack: Vec<u64> = []
+    // Loop-local control-flow fixups are stacked so nested loops retain their
+    // own break/continue destinations during compilation and helper inlining.
+    priv loop_contexts: Vec<VmLoopContext> = []
+}
+

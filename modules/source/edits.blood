@@ -1,0 +1,29 @@
+namespace fibrin
+
+priv struct Edit {
+    priv lo: u64
+    priv hi: u64
+    priv text: str
+}
+
+priv fn apply_edits(source: str, move edits: Vec<Edit>) -> str fails { FrontendError } {
+    if edits.len() == 0 { return source.clone() }
+    edits.sort_by { a, b => a.lo.cmp(b.lo) }
+    let output = ""
+    let cursor: u64 = 0
+    for edit in edits {
+        if edit.lo < cursor || edit.hi < edit.lo || edit.hi > source.len() {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: edit.lo,
+                message: "overlapping or invalid source edit",
+            }
+        }
+        output.push(source[cursor..edit.lo])
+        output.push(edit.text)
+        cursor = edit.hi
+    }
+    output.push(source[cursor..source.len()])
+    output
+}
+

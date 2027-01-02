@@ -1,0 +1,179 @@
+namespace fibrin
+
+@derive(Copy, Eq)
+pub enum NameStrategy {
+    Compact
+    Opaque
+    Mixed
+    Contextual
+}
+
+@derive(Copy, Eq)
+pub enum NameCharacterSet {
+    Letters
+    Alphanumeric
+}
+
+@derive(Copy, Eq)
+priv enum NameCategory {
+    Local
+    Parameter
+    Closure
+    Function
+    Type
+    Generated
+}
+
+priv struct NameAllocator {
+    priv seed: u64
+    priv serial: u64
+    priv strategy: NameStrategy
+    priv character_set: NameCharacterSet
+    priv occupied: Vec<str>
+}
+
+priv fn is_name_keyword(name: str) -> bool {
+    name == "as" || name == "break" || name == "comptime" || name == "const" ||
+        name == "continue" || name == "defer" || name == "else" || name == "enum" ||
+        name == "errdefer" || name == "fail" || name == "false" || name == "fn" ||
+        name == "for" || name == "from" || name == "if" || name == "impl" ||
+        name == "in" || name == "is" || name == "let" || name == "loop" ||
+        name == "match" || name == "move" || name == "mut" || name == "namespace" ||
+        name == "needs" || name == "priv" || name == "pub" || name == "requires" ||
+        name == "return" || name == "struct" || name == "trait" || name == "true" ||
+        name == "type" || name == "while" || name == "where"
+}
+
+priv fn naming_entropy(seed: u64, serial: u64, attempt: u64) -> u64 {
+    let modulus = 2147483647u64
+    let mixed = ((seed % modulus) + ((serial % modulus) * 48271u64) % modulus +
+        ((attempt % modulus) * 40692u64) % modulus + 1u64) % modulus
+    let first = (mixed * 48271u64) % modulus
+    (first * 48271u64) % modulus
+}
+
+priv fn compact_identifier(index: u64, uppercase_first: bool) -> str {
+    let alphabet = if uppercase_first {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    } else {
+        "abcdefghijklmnopqrstuvwxyz"
+    }
+    let remaining = index + 1u64
+    let reversed: str = ""
+    while remaining > 0 {
+        let digit = (remaining - 1u64) % 26u64
+        reversed.push(alphabet[digit..digit + 1u64])
+        remaining = (remaining - 1u64) / 26u64
+    }
+    let output: str = ""
+    for i in 0..reversed.len() {
+        output.push(reversed[reversed.len() - i - 1u64..reversed.len() - i])
+    }
+    output
+}
+
+priv fn random_identifier(
+    seed: u64,
+    serial: u64,
+    attempt: u64,
+    mixed: bool,
+    character_set: NameCharacterSet,
+    uppercase_first: bool,
+) -> str {
+    let letters = if uppercase_first {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    } else {
+        "abcdefghijklmnopqrstuvwxyz"
+    }
+    let tail = if character_set is .Letters {
+        "abcdefghijklmnopqrstuvwxyz"
+    } else {
+        "abcdefghijklmnopqrstuvwxyz0123456789"
+    }
+    let state = naming_entropy(seed, serial, attempt)
+    let length = if mixed { 1u64 + state % 7u64 } else { 3u64 + state % 3u64 }
+    let output = letters[state % letters.len()..state % letters.len() + 1u64].clone()
+    while output.len() < length {
+        state = (state * 48271u64) % 2147483647u64
+        let index = state % tail.len()
+        output.push(tail[index..index + 1u64])
+    }
+    output
+}
+
+priv fn candidate_name(
+    seed: u64,
+    start: u64,
+    occupied: [str],
+    strategy: NameStrategy,
+    category: NameCategory,
+    character_set: NameCharacterSet,
+) -> (str, u64) {
+    let effective = if strategy is .Contextual {
+        if category is .Function || category is .Generated { NameStrategy.Opaque }
+        else if category is .Closure { NameStrategy.Mixed }
+        else { NameStrategy.Compact }
+    } else {
+        strategy
+    }
+    let serial = start
+    let attempt: u64 = 0
+    // Blood requires uppercase-leading names for type constructor paths.
+    let uppercase_first = category is .Type
+    loop {
+        let candidate = if effective is .Compact {
+            compact_identifier(serial + seed % 26u64 + attempt, uppercase_first)
+        } else if effective is .Opaque {
+            random_identifier(seed, serial, attempt, false, character_set, uppercase_first)
+        } else {
+            random_identifier(seed, serial, attempt, true, character_set, uppercase_first)
+        }
+        if !contains_str(occupied, candidate) && !is_name_keyword(candidate) {
+            break (candidate, serial + 1u64)
+        }
+        attempt += 1u64
+    }
+}
+
+priv fn name_allocator(
+    ast: Ast,
+    seed: u64,
+    strategy: NameStrategy,
+    character_set: NameCharacterSet,
+) -> NameAllocator {
+    let names = NameAllocator {
+        seed,
+        serial: 0,
+        strategy,
+        character_set,
+        occupied: [],
+    }
+    for token in ast.tokens {
+        if token.kind is .Word {
+            names.occupied.push(token_text(ast.source, token).to_owned())
+        }
+    }
+    names
+}
+
+priv fn fresh_name(mut names: NameAllocator, category: NameCategory) -> str {
+    let (candidate, next_serial) = candidate_name(
+        names.seed,
+        names.serial,
+        names.occupied.view_of(),
+        names.strategy,
+        category,
+        names.character_set,
+    )
+    names.serial = next_serial
+    names.occupied.push(candidate.clone())
+    candidate
+}
+
+priv fn contains_str(values: [str], want: str) -> bool {
+    for value in values {
+        if value == want { return true }
+    }
+    false
+}
+

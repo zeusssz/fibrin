@@ -1,0 +1,296 @@
+namespace fibrin
+
+pub struct CliError {
+    pub message: str
+}
+
+pub struct ObfuscateOptions {
+    pub input: str
+    pub output: str
+    pub mapping_path: str
+    pub report_path: str
+    pub seed: u64
+    pub seed_set: bool
+    pub preserve: Vec<str>
+    pub dry_run: bool
+    pub overwrite: bool
+    pub recursive: bool
+    pub verbose: bool
+    pub quiet: bool
+    pub config: TransformConfig
+}
+
+priv fn parse_seed(text: str) -> Option<u64> {
+    let parsed = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+priv fn equal_any(text: str, a: str, b: str) -> bool {
+    text == a || text == b
+}
+
+priv fn fresh_build_seed() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(8u64)?
+    std.bytes.load_u64_be(bytes.view_of(), 0u64)
+}
+
+priv fn preset_defaults(preset: str) -> TransformConfig {
+    if preset == "safe" {
+        TransformConfig {
+            control_flow: false,
+            comparisons: false,
+        }
+    } else if preset == "aggressive" {
+        TransformConfig {
+            flatten: true,
+            aggressive: true,
+            data_flow: true,
+            data_encoding: true,
+            private_call_indirection: true,
+            minify: true,
+            opaque_predicates: true,
+        }
+    } else if preset == "hardened" {
+        TransformConfig {
+            control_flow: true,
+            flatten: true,
+            aggressive: true,
+            data_flow: true,
+            data_encoding: true,
+            private_call_indirection: true,
+            virtualize: true,
+            minify: true,
+            opaque_predicates: true,
+            name_strategy: .Opaque,
+        }
+    } else {
+        TransformConfig { flatten: true, data_flow: true, data_encoding: true }
+    }
+}
+
+pub fn parse_obfuscate_options(args: [str]) -> ObfuscateOptions fails { CliError } {
+    let input: str = ""
+    let output: str = ""
+    let mapping_path: str = ""
+    let report_path: str = ""
+    let seed: u64 = 0u64
+    let seed_set = false
+    let preserve: Vec<str> = []
+    let dry_run = false
+    let overwrite = false
+    let no_rename = false
+    let no_strings = false
+    let no_numbers = false
+    let no_expressions = false
+    let no_booleans = false
+    let no_comparisons = false
+    let data_flow = false
+    let no_data_flow = false
+    let data_encoding = false
+    let no_data_encoding = false
+    let indirect_calls = false
+    let no_indirect_calls = false
+    let virtualize = false
+    let no_virtualize = false
+    let minify = false
+    let no_minify = false
+    let opaque = false
+    let no_opaque = false
+    let anti_debug = false
+    let no_anti_debug = false
+    let name_strategy_set = false
+    let no_control_flow = false
+    let flatten = false
+    let preset: str = "balanced"
+    let name_strategy: NameStrategy = .Mixed
+    let name_character_set: NameCharacterSet = .Alphanumeric
+    let recursive = false
+    let verbose = false
+    let quiet = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if equal_any(arg, "-o", "--out") {
+            if i + 1u64 >= args.len() { fail CliError { message: "--out requires a path" } }
+            output = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--mapping" {
+            if i + 1u64 >= args.len() { fail CliError { message: "--mapping requires a path" } }
+            mapping_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--report" {
+            if i + 1u64 >= args.len() { fail CliError { message: "--report requires a file path" } }
+            report_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--preset" {
+            if i + 1u64 >= args.len() { fail CliError { message: "--preset requires safe, balanced, aggressive, or hardened" } }
+            let selected = args[i + 1u64]
+            if selected != "safe" && selected != "balanced" && selected != "aggressive" && selected != "hardened" {
+                fail CliError { message: "unknown preset `${selected}`" }
+            }
+            preset = selected.clone()
+            i += 2u64
+        } else if arg == "--names" {
+            if i + 1u64 >= args.len() { fail CliError { message: "--names requires compact, opaque, mixed, or contextual" } }
+            let selected = args[i + 1u64]
+            if selected == "compact" { name_strategy = .Compact }
+            else if selected == "opaque" { name_strategy = .Opaque }
+            else if selected == "mixed" { name_strategy = .Mixed }
+            else if selected == "contextual" { name_strategy = .Contextual }
+            else { fail CliError { message: "unknown naming strategy `${selected}`" } }
+            name_strategy_set = true
+            i += 2u64
+        } else if arg == "--name-charset" {
+            if i + 1u64 >= args.len() { fail CliError { message: "--name-charset requires letters or alphanumeric" } }
+            let selected = args[i + 1u64]
+            if selected == "letters" { name_character_set = .Letters }
+            else if selected == "alphanumeric" { name_character_set = .Alphanumeric }
+            else { fail CliError { message: "unknown name character set `${selected}`" } }
+            i += 2u64
+        } else if arg == "--seed" {
+            if i + 1u64 >= args.len() { fail CliError { message: "--seed requires a non-negative integer" } }
+            let parsed = parse_seed(args[i + 1u64])
+            if parsed is .None { fail CliError { message: "invalid seed `${args[i + 1u64]}`" } }
+            seed = parsed.unwrap_or(0u64)
+            seed_set = true
+            i += 2u64
+        } else if arg == "--preserve" {
+            if i + 1u64 >= args.len() { fail CliError { message: "--preserve requires an identifier" } }
+            preserve.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if arg == "--overwrite" {
+            overwrite = true
+            i += 1u64
+        } else if arg == "--verbose" || arg == "-v" {
+            verbose = true
+            i += 1u64
+        } else if arg == "--quiet" || arg == "-q" {
+            quiet = true
+            i += 1u64
+        } else if arg == "--no-rename" {
+            no_rename = true
+            i += 1u64
+        } else if arg == "--no-strings" {
+            no_strings = true
+            i += 1u64
+        } else if arg == "--no-numbers" {
+            no_numbers = true
+            i += 1u64
+        } else if arg == "--no-expressions" {
+            no_expressions = true
+            i += 1u64
+        } else if arg == "--no-booleans" {
+            no_booleans = true
+            i += 1u64
+        } else if arg == "--no-comparisons" {
+            no_comparisons = true
+            i += 1u64
+        } else if arg == "--data-flow" {
+            data_flow = true
+            i += 1u64
+        } else if arg == "--no-data-flow" {
+            no_data_flow = true
+            i += 1u64
+        } else if arg == "--data-encoding" {
+            data_encoding = true
+            i += 1u64
+        } else if arg == "--no-data-encoding" {
+            no_data_encoding = true
+            i += 1u64
+        } else if arg == "--indirect-calls" {
+            indirect_calls = true
+            i += 1u64
+        } else if arg == "--no-indirect-calls" {
+            no_indirect_calls = true
+            i += 1u64
+        } else if arg == "--virtualize" {
+            virtualize = true
+            i += 1u64
+        } else if arg == "--no-virtualize" {
+            no_virtualize = true
+            i += 1u64
+        } else if arg == "--minify" {
+            minify = true
+            i += 1u64
+        } else if arg == "--no-minify" {
+            no_minify = true
+            i += 1u64
+        } else if arg == "--opaque" {
+            opaque = true
+            i += 1u64
+        } else if arg == "--no-opaque" {
+            no_opaque = true
+            i += 1u64
+        } else if arg == "--anti-debug" {
+            anti_debug = true
+            i += 1u64
+        } else if arg == "--no-anti-debug" {
+            no_anti_debug = true
+            i += 1u64
+        } else if arg == "--no-control-flow" {
+            no_control_flow = true
+            i += 1u64
+        } else if arg == "--flatten" {
+            flatten = true
+            i += 1u64
+        } else if arg == "--recursive" {
+            recursive = true
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail CliError { message: "unknown option `${arg}`" }
+        } else if input == "" {
+            input = arg.clone()
+            i += 1u64
+        } else {
+            fail CliError { message: "unexpected extra input `${arg}`" }
+        }
+    }
+    if input == "" || output == "" {
+        fail CliError { message: "obfuscate requires an input file and -o/--out output path" }
+    }
+    if verbose && quiet {
+        fail CliError { message: "--verbose and --quiet cannot be used together" }
+    }
+    let defaults = preset_defaults(preset)
+    let config = TransformConfig {
+        rename: defaults.rename && !no_rename,
+        strings: defaults.strings && !no_strings,
+        numbers: defaults.numbers && !no_numbers,
+        expressions: defaults.expressions && !no_expressions,
+        control_flow: defaults.control_flow && !no_control_flow,
+        booleans: defaults.booleans && !no_booleans && !no_expressions,
+        comparisons: defaults.comparisons && !no_comparisons && !no_expressions,
+        data_flow: (defaults.data_flow || data_flow) && !no_data_flow,
+        data_encoding: (defaults.data_encoding || data_encoding) && !no_data_encoding,
+        private_call_indirection: (defaults.private_call_indirection || indirect_calls) && !no_indirect_calls,
+        virtualize: (defaults.virtualize || virtualize) && !no_virtualize,
+        flatten: !no_control_flow && (flatten || defaults.flatten),
+        aggressive: defaults.aggressive,
+        name_strategy: if name_strategy_set { name_strategy } else { defaults.name_strategy },
+        name_character_set,
+        minify: (defaults.minify || minify) && !no_minify,
+        opaque_predicates: (defaults.opaque_predicates || opaque) && !no_opaque,
+        anti_debug: anti_debug && !no_anti_debug,
+    }
+    ObfuscateOptions {
+        input,
+        output,
+        mapping_path,
+        report_path,
+        seed,
+        seed_set,
+        preserve,
+        dry_run,
+        overwrite,
+        recursive,
+        verbose,
+        quiet,
+        config,
+    }
+}

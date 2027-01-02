@@ -1,0 +1,86 @@
+namespace fibrin
+
+pub fn cli_version() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("fibrin 0.1.0 | Blood 0.0.23\n")?
+    0
+}
+
+pub fn cli_banner() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("FIBRIN  0.1.0\n")?
+    std.sys.Stdio.write_out("Blood source obfuscator  |  Blood 0.0.23\n\n")?
+    0
+}
+
+pub fn cli_progress(
+    enabled: bool,
+    current: u64,
+    total: u64,
+    label: str,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if enabled { std.sys.Stdio.write_out("[${current}/${total}] ${label}\n")? }
+    0
+}
+
+pub fn cli_print_pass_plan(config: TransformConfig) -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let passes = transform_pass_plan(config)
+    std.sys.Stdio.write_out("\nPlanned transformation passes:\n")?
+    for index in 0..passes.len() {
+        std.sys.Stdio.write_out("  [${index + 1u64}/${passes.len()}] ${transform_pass_label(passes[index])}\n")?
+    }
+    0
+}
+
+pub fn help() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = ""
+    text.push("FIBRIN 0.1.0  |  Blood source obfuscator  |  Blood 0.0.23\n\n")
+    text.push("USAGE\n")
+    text.push("  fibrin obfuscate <input.blood|project-dir> -o <output.blood|output-dir> [options]\n")
+    text.push("  fibrin ast <input.blood> [--tree] [--symbols]\n")
+    text.push("  fibrin inspect <input.blood>\n")
+    text.push("  fibrin verify <input.blood>\n")
+    text.push("  fibrin version | --version | help\n\n")
+    text.push("BUILD PRESETS\n")
+    text.push("  --preset safe|balanced|aggressive|hardened   Select a transformation profile (default: balanced)\n")
+    text.push("  --names compact|opaque|mixed|contextual       Identifier naming strategy\n")
+    text.push("  --name-charset letters|alphanumeric           Generated identifier alphabet\n")
+    text.push("\nTRANSFORM CONTROLS\n")
+    text.push("  --no-rename          Disable semantic renaming\n")
+    text.push("  --no-strings         Disable string protection\n")
+    text.push("  --no-numbers         Disable numeric transformations\n")
+    text.push("  --no-expressions     Disable arithmetic, Boolean, and comparison rewrites\n")
+    text.push("  --no-booleans        Disable Boolean transformations\n")
+    text.push("  --no-comparisons     Disable comparison transformations\n")
+    text.push("  --no-control-flow    Disable CFG flattening and loop/conditional restructuring\n")
+    text.push("  --flatten            Enable eligible CFG flattening\n")
+    text.push("  --data-flow | --no-data-flow\n")
+    text.push("  --data-encoding | --no-data-encoding\n")
+    text.push("  --indirect-calls | --no-indirect-calls\n")
+    text.push("  --virtualize | --no-virtualize\n")
+    text.push("  --minify | --no-minify\n")
+    text.push("  --opaque | --no-opaque\n")
+    text.push("  --anti-debug | --no-anti-debug\n")
+    text.push("\nOUTPUT AND DIAGNOSTICS\n")
+    text.push("  -o, --out PATH       Output file or project directory\n")
+    text.push("  --mapping FILE       Write the symbol mapping separately\n")
+    text.push("  --report FILE        Write detailed statistics and skipped-pass reasons\n")
+    text.push("  --seed N             Set a reproducible 64-bit build seed\n")
+    text.push("  --preserve NAME      Preserve eligible declarations with this name (repeatable)\n")
+    text.push("  --recursive          Enable project-directory processing\n")
+    text.push("  --dry-run            Analyze and transform without writing outputs\n")
+    text.push("  --overwrite          Replace existing files (project output directories must be new)\n")
+    text.push("  -v, --verbose        Show the ordered pass plan and detailed diagnostics\n")
+    text.push("  -q, --quiet          Suppress banner, progress, and success summaries\n\n")
+    text.push("EXAMPLES\n")
+    text.push("  fibrin obfuscate app.blood -o app.obf.blood --preset hardened\n")
+    text.push("  fibrin obfuscate src -o build/obfuscated --recursive --report build/report.txt\n")
+    text.push("  fibrin obfuscate app.blood -o app.obf.blood --seed 1337 --dry-run\n\n")
+    text.push("NOTES\n")
+    text.push("  A fresh OS-random seed is used unless --seed is supplied. A seed makes output reproducible; it is not a secret.\n")
+    text.push("  VM and CFG passes skip unsupported functions conservatively. Use --verbose or --report to inspect those decisions.\n")
+    text.push("  `verify` invokes `blood check`; it does not prove behavioral equivalence.\n")
+    std.sys.Stdio.write_out(text)?
+    0
+}

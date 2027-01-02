@@ -1,0 +1,81 @@
+namespace fibrin
+
+priv fn ast_file(path: str, tree: bool, symbols: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let source = std.sys.Fs.read_text(path)?
+    let ast = try { parse_ast(source)? } catch {
+        FrontendError { at, message, .. } => {
+            std.sys.Stdio.eprintln("cannot parse input at byte ${at}: ${message}")
+            return 1
+        }
+    }
+    if symbols {
+        std.sys.Stdio.write_out(semantic_dump(analyze_ast(ast)))?
+    } else {
+        std.sys.Stdio.write_out(ast_dump(ast, tree))?
+    }
+    0
+}
+
+priv fn report(
+    source: str,
+    seed: u64,
+    preserve: [str],
+    config: TransformConfig,
+) -> Obfuscation fails { FrontendError } {
+    if config.rename && config.strings && config.numbers && config.control_flow &&
+        config.expressions && config.booleans && config.comparisons &&
+        !config.flatten && !config.aggressive && config.private_functions &&
+        !config.data_flow &&
+        !config.virtualize && !config.minify && !config.opaque_predicates &&
+        !config.anti_debug &&
+        config.name_strategy is .Mixed &&
+        config.name_character_set is .Alphanumeric
+    {
+        return obfuscate(source, seed, preserve)?
+    }
+    obfuscate_with_config(source, seed, preserve, config)?
+}
+
+priv fn inspect_file(path: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let source = std.sys.Fs.read_text(path)?
+    let result = try {
+        report(
+            source,
+            0,
+            [],
+            TransformConfig { rename: true, strings: true, numbers: true, control_flow: true },
+        )?
+    } catch {
+        FrontendError { at, message, .. } => {
+            std.sys.Stdio.eprintln("error at byte ${at}: ${message}")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("Found ${result.functions} function bodies; renamed bindings: ${result.renamed}; strings transformed: ${result.strings} (${result.string_bytes} bytes); numeric literals transformed: ${result.numbers} (${result.number_expressions} expression forms); boolean expressions transformed: ${result.boolean_expressions}; comparisons transformed: ${result.comparison_expressions}; conditionals restructured: ${result.control_flow}; expression CFGs flattened: ${result.expression_flattened_functions}; statement CFGs flattened: ${result.statement_flattened_functions}; CFG functions skipped: ${result.cfg_skipped}; preserved bindings: ${result.skipped}.\n")?
+    0
+}
+
+priv fn verify_file(path: str) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let compiler = std.sys.Env.var_non_empty("fibrin_COMPILER") ?? "blood"
+    let command = std.sys.command(compiler)
+    std.sys.arg(mut command, "check")
+    std.sys.arg(mut command, path)
+    let output = std.sys.Process.run_status(command)?
+    if output.status == (std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.write_out("Blood compiler check passed for `${path}`.\n")?
+        return 0
+    }
+    if output.stdout.len > 0 { std.sys.Stdio.write_out(output.stdout)? }
+    if output.stderr.len > 0 { std.sys.Stdio.eprintln(output.stderr) }
+    std.sys.Stdio.eprintln("Blood compiler check failed for `${path}`.")
+    1
+}

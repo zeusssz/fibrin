@@ -1,0 +1,145 @@
+namespace fibrin
+
+priv fn transform_proc_status_is_traced(status: str) -> bool {
+    let cursor: u64 = 0u64
+    while cursor + 10u64 <= status.len() {
+        if (cursor == 0u64 || status.byte(cursor - 1u64) == 10u8) &&
+            status[cursor..cursor + 10u64] == "TracerPid:"
+        {
+            let value_at: u64 = cursor + 10u64
+            while value_at < status.len() &&
+                (status.byte(value_at) == 32u8 || status.byte(value_at) == 9u8)
+            {
+                value_at += 1u64
+            }
+            while value_at < status.len() {
+                let byte = status.byte(value_at)
+                if byte < 48u8 || byte > 57u8 { break }
+                if byte != 48u8 { return true }
+                value_at += 1u64
+            }
+            return false
+        }
+        cursor += 1u64
+    }
+    false
+}
+
+priv fn transform_anti_debug(
+    source: str,
+    mut names: NameAllocator,
+) -> (str, u64) fails { FrontendError } {
+    let ast = parse_ast(source)?
+    let entry = for function in 0..ast.nodes.len() {
+        let node = ast.nodes[function]
+        if node.kind is .Function && node.parent == ast.root &&
+            node.name == "main" && !(node.visibility is .Private)
+        { break function }
+    } else { std.u64.MAX }
+    if entry == std.u64.MAX { return (source.clone(), 0u64) }
+
+    let function = ast.nodes[entry]
+    let body = for child in function.children {
+        if ast.nodes[child].kind is .Block { break child }
+    } else { std.u64.MAX }
+    if body == std.u64.MAX {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: function.span.lo,
+            message: "anti-debug check requires a main function body",
+        }
+    }
+    let body_open = for token_index in 0..ast.tokens.len() {
+        let token = ast.tokens[token_index]
+        if token.lo >= ast.nodes[body].span.lo &&
+            token.hi <= ast.nodes[body].span.hi &&
+            is_punct(source, token, "{")
+        { break token_index }
+    } else { std.u64.MAX }
+    if body_open == std.u64.MAX {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: ast.nodes[body].span.lo,
+            message: "anti-debug check could not locate the main body",
+        }
+    }
+
+    let helper_name = fresh_name(mut names, .Generated)
+    let edits: Vec<Edit> = []
+    let needs_clause: u64 = std.u64.MAX
+    for token_index in 0..body_open {
+        let token = ast.tokens[token_index]
+        if token.lo < function.span.lo || !is_word(source, token, "needs") {
+            continue
+        }
+        needs_clause = token_index
+        break
+    }
+    if needs_clause != std.u64.MAX {
+        let open = for token_index in needs_clause + 1u64..body_open {
+            if is_punct(source, ast.tokens[token_index], "{") {
+                break token_index
+            }
+        } else { std.u64.MAX }
+        if open == std.u64.MAX || ast.pairs[open] == std.u64.MAX {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: ast.tokens[needs_clause].lo,
+                message: "anti-debug check could not update the main effect contract",
+            }
+        }
+        let close = ast.pairs[open]
+        let contents = source[ast.tokens[open].hi..ast.tokens[close].lo]
+        if !contents.contains("std.sys.Fs") {
+            let addition = if contents.trim() == "" {
+                "std.sys.Fs"
+            } else {
+                ", std.sys.Fs"
+            }
+            edits.push(Edit {
+                lo: ast.tokens[close].lo,
+                hi: ast.tokens[close].lo,
+                text: addition,
+            })
+        }
+    } else {
+        let insertion = ast.tokens[body_open].lo
+        for token_index in 0..body_open {
+            let token = ast.tokens[token_index]
+            if token.lo < function.span.lo { continue }
+            if is_word(source, token, "fails") ||
+                is_word(source, token, "where") ||
+                is_word(source, token, "ensures") ||
+                is_word(source, token, "requires")
+            {
+                insertion = token.lo
+                break
+            }
+        }
+        edits.push(Edit {
+            lo: insertion,
+            hi: insertion,
+            text: " needs { std.sys.Fs } ",
+        })
+    }
+    edits.push(Edit {
+        lo: ast.tokens[body_open].hi,
+        hi: ast.tokens[body_open].hi,
+        text: "\n    if ${helper_name}() { assert(false) }\n",
+    })
+    let staged = apply_edits(source, edits)?
+    let staged_ast = parse_ast(staged)?
+    let namespace_name = ast_namespace_at(ast, function.span.lo)
+    let insertion = ast_namespace_insert_at(staged_ast, namespace_name)
+    let status_name = fresh_name(mut names, .Local)
+    let cursor_name = fresh_name(mut names, .Local)
+    let value_at_name = fresh_name(mut names, .Local)
+    let byte_name = fresh_name(mut names, .Local)
+    let helper = "\npriv fn ${helper_name}() -> bool needs { std.sys.Fs } {\n    let ${status_name} = try { std.sys.Fs.read_text(\"/proc/self/status\")? } catch { _ => return false }\n    let ${cursor_name}: u64 = 0u64\n    while ${cursor_name} + 10u64 <= ${status_name}.len() {\n        if (${cursor_name} == 0u64 || ${status_name}.byte(${cursor_name} - 1u64) == 10u8) && ${status_name}[${cursor_name}..${cursor_name} + 10u64] == \"TracerPid:\" {\n            let ${value_at_name}: u64 = ${cursor_name} + 10u64\n            while ${value_at_name} < ${status_name}.len() && (${status_name}.byte(${value_at_name}) == 32u8 || ${status_name}.byte(${value_at_name}) == 9u8) {\n                ${value_at_name} += 1u64\n            }\n            while ${value_at_name} < ${status_name}.len() {\n                let ${byte_name} = ${status_name}.byte(${value_at_name})\n                if ${byte_name} < 48u8 || ${byte_name} > 57u8 { break }\n                if ${byte_name} != 48u8 { return true }\n                ${value_at_name} += 1u64\n            }\n            return false\n        }\n        ${cursor_name} += 1u64\n    }\n    false\n}\n"
+    let output = apply_edits(
+        staged,
+        [Edit { lo: insertion, hi: insertion, text: helper }],
+    )?
+    let _ = validate_generated_source(output)?
+    (output, 1u64)
+}
