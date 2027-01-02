@@ -1,15 +1,17 @@
 <p align="center">
   <img src="https://github.com/user-attachments/assets/4c397d45-1bea-449c-b816-f6bffad27d8d" width="300" alt="Logo">
 </p>
-<pre align= "center"><code>
+<div align="center">
+<pre><code>
  ,───.,─.,───.   ,───.  ,─..─. .─. 
  │ .─'│(││ .─.╲  │ .─.╲ │(││  ╲│ │ 
  │ `─.(_)│ │─' ╲ │ `─'╱ (_)│   │ │ 
  │ .─'│ ││ │──. ╲│   (  │ ││ │╲  │ 
  │ │  │ ││ │`─' ╱│ │╲ ╲ │ ││ │ │)│ 
  )╲│  `─'╱( `──' │_│ ╲)╲`─'╱(  (_) 
-(__)    (__)         (__) (__)     
+(__)    (__)         (__) (__)&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
 </code></pre>
+</div>
 <p align="center">
   <img src="https://img.shields.io/github/stars/zeusssz/fibrin?style=flat-square" alt="Stars" />
   <img src="https://img.shields.io/github/forks/zeusssz/fibrin?style=flat-square" alt="Forks" />
