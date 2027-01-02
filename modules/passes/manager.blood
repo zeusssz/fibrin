@@ -1,0 +1,310 @@
+namespace fibrin
+
+@derive(Copy, Eq)
+pub enum TransformPass {
+    Analysis
+    Rename
+    EncodeTables
+    EncodeImmutableLocals
+    EncodeMutableLocals
+    Strings
+    Comparisons
+    Numbers
+    Booleans
+    DataFlow
+    CallPlanning
+    CallIndirection
+    FlattenControlFlow
+    RestructureLoops
+    RestructureConditionals
+    OpaquePredicates
+    Virtualization
+    AntiDebug
+    Minify
+    Validation
+    ProjectVirtualization
+    ProjectCleanup
+    ProjectValidation
+}
+
+@derive(Copy, Eq)
+pub enum TransformPassScope {
+    File
+    Project
+}
+
+pub struct TransformPassSpec {
+    pub pass: TransformPass
+    pub scope: TransformPassScope
+    pub prerequisites: Vec<TransformPass>
+    pub requires_fresh_analysis: bool
+    pub invalidates_analysis: bool
+}
+
+pub fn transform_pass_order(config: TransformConfig) -> Vec<TransformPass> {
+    let order: Vec<TransformPass> = [
+        .Analysis,
+        .Rename,
+        .EncodeTables,
+        .EncodeImmutableLocals,
+        .EncodeMutableLocals,
+        .Strings,
+        .Comparisons,
+        .Numbers,
+        .Booleans,
+        .DataFlow,
+        .CallPlanning,
+        .CallIndirection,
+        .FlattenControlFlow,
+        .RestructureLoops,
+        .RestructureConditionals,
+        .OpaquePredicates,
+        .Virtualization,
+        .AntiDebug,
+    ]
+    if config.project_mode {
+        order.push(.Validation)
+        order.push(.ProjectVirtualization)
+        order.push(.ProjectCleanup)
+        order.push(.Minify)
+        order.push(.ProjectValidation)
+    } else {
+        order.push(.Minify)
+        order.push(.Validation)
+    }
+    order
+}
+
+pub fn transform_pass_label(pass: TransformPass) -> str {
+    if pass is .Analysis { "Frontend and program analysis" }
+    else if pass is .Rename { "Semantic renaming" }
+    else if pass is .EncodeTables { "Private table encoding" }
+    else if pass is .EncodeImmutableLocals { "Immutable local encoding" }
+    else if pass is .EncodeMutableLocals { "Mutable local encoding" }
+    else if pass is .Strings { "String protection" }
+    else if pass is .Comparisons { "Comparison transformations" }
+    else if pass is .Numbers { "Numeric transformations" }
+    else if pass is .Booleans { "Boolean transformations" }
+    else if pass is .DataFlow { "Data-flow transformations" }
+    else if pass is .CallPlanning { "Call and VM eligibility analysis" }
+    else if pass is .CallIndirection { "Private-call indirection" }
+    else if pass is .FlattenControlFlow { "Control-flow flattening" }
+    else if pass is .RestructureLoops { "Loop restructuring" }
+    else if pass is .RestructureConditionals { "Conditional restructuring" }
+    else if pass is .OpaquePredicates { "Opaque predicates" }
+    else if pass is .Virtualization { "Single-file VM emission" }
+    else if pass is .AntiDebug { "Anti-debug instrumentation" }
+    else if pass is .Minify { "Token-safe source compaction" }
+    else if pass is .Validation { "Per-file source validation" }
+    else if pass is .ProjectVirtualization { "Whole-project VM emission" }
+    else if pass is .ProjectCleanup { "Whole-project dead-constant cleanup" }
+    else { "Whole-project output validation" }
+}
+
+priv fn transform_pass_enabled(pass: TransformPass, config: TransformConfig) -> bool {
+    if pass is .Analysis || pass is .CallPlanning || pass is .Validation { return true }
+    if pass is .ProjectCleanup || pass is .ProjectValidation { return config.project_mode }
+    if pass is .Rename { return config.rename }
+    if pass is .EncodeTables || pass is .EncodeImmutableLocals || pass is .EncodeMutableLocals {
+        return config.data_encoding
+    }
+    if pass is .Strings { return config.strings }
+    if pass is .Comparisons { return config.comparisons }
+    if pass is .Numbers { return config.numbers }
+    if pass is .Booleans { return config.booleans }
+    if pass is .DataFlow { return config.data_flow }
+    if pass is .CallIndirection { return config.private_call_indirection }
+    if pass is .FlattenControlFlow { return config.flatten }
+    if pass is .RestructureLoops || pass is .RestructureConditionals { return config.control_flow }
+    if pass is .OpaquePredicates { return config.opaque_predicates }
+    if pass is .Virtualization { return config.virtualize && !config.defer_virtualization }
+    if pass is .ProjectVirtualization { return config.project_mode && config.virtualize && config.defer_virtualization }
+    if pass is .Minify { return config.minify }
+    if pass is .AntiDebug { return config.anti_debug }
+    false
+}
+
+priv fn transform_pass_scope(pass: TransformPass, config: TransformConfig) -> TransformPassScope {
+    if pass is .ProjectVirtualization || pass is .ProjectCleanup || pass is .ProjectValidation ||
+        (pass is .Minify && config.project_mode)
+    { .Project } else { .File }
+}
+
+priv fn transform_pass_requires_analysis(pass: TransformPass) -> bool {
+    pass is .Rename || pass is .CallPlanning
+}
+
+priv fn transform_pass_invalidates_analysis(pass: TransformPass) -> bool {
+    !(pass is .Analysis) && !(pass is .CallPlanning) && !(pass is .Validation) &&
+        !(pass is .ProjectValidation)
+}
+
+pub fn transform_pass_specs(config: TransformConfig) -> Vec<TransformPassSpec> {
+    let specs: Vec<TransformPassSpec> = []
+    let previous_file: Option<TransformPass> = .None
+    let previous_project: Option<TransformPass> = .None
+    for pass in transform_pass_order(config) {
+        if !transform_pass_enabled(pass, config) { continue }
+        let scope = transform_pass_scope(pass, config)
+        let prerequisites: Vec<TransformPass> = []
+        if scope is .File {
+            if previous_file is .Some(previous) { prerequisites.push(previous) }
+        } else {
+            if previous_project is .Some(previous) {
+                prerequisites.push(previous)
+            } else {
+                prerequisites.push(.Validation)
+            }
+        }
+        if (pass is .CallIndirection || pass is .FlattenControlFlow ||
+            pass is .RestructureLoops || pass is .RestructureConditionals ||
+            pass is .OpaquePredicates || pass is .Virtualization) &&
+            !contains_transform_pass(prerequisites.view_of(), .CallPlanning)
+        {
+            prerequisites.push(.CallPlanning)
+        }
+        specs.push(TransformPassSpec {
+            pass,
+            scope,
+            prerequisites,
+            requires_fresh_analysis: transform_pass_requires_analysis(pass),
+            invalidates_analysis: transform_pass_invalidates_analysis(pass),
+        })
+        if scope is .File { previous_file = .Some(pass) }
+        else { previous_project = .Some(pass) }
+    }
+    specs
+}
+
+priv fn contains_transform_pass(passes: [TransformPass], wanted: TransformPass) -> bool {
+    for pass in passes {
+        if pass == wanted { return true }
+    }
+    false
+}
+
+pub fn transform_pass_prerequisites_satisfied(
+    prerequisites: [TransformPass],
+    completed: [TransformPass],
+) -> bool {
+    for index in 0..prerequisites.len() {
+        if !contains_transform_pass(completed, prerequisites[index]) { return false }
+    }
+    true
+}
+
+pub fn transform_pass_specs_for_scope(
+    config: TransformConfig,
+    scope: TransformPassScope,
+) -> Vec<TransformPassSpec> {
+    let selected: Vec<TransformPassSpec> = []
+    for spec in transform_pass_specs(config) {
+        if spec.scope == scope { selected.push(spec.clone()) }
+    }
+    selected
+}
+
+pub fn transform_pass_plan(config: TransformConfig) -> Vec<TransformPass> {
+    let passes: Vec<TransformPass> = []
+    for spec in transform_pass_specs(config) { passes.push(spec.pass) }
+    passes
+}
+
+pub fn transform_pass_plan_for_scope(
+    config: TransformConfig,
+    scope: TransformPassScope,
+) -> Vec<TransformPass> {
+    let passes: Vec<TransformPass> = []
+    for spec in transform_pass_specs_for_scope(config, scope) { passes.push(spec.pass) }
+    passes
+}
+
+pub fn transform_pass_specs_are_valid(specs: [TransformPassSpec]) -> bool {
+    if specs.len() < 2u64 || !(specs[0].pass is .Analysis) { return false }
+    let last = specs[specs.len() - 1u64].pass
+    if !(last is .Validation) && !(last is .ProjectValidation) { return false }
+    let executed: Vec<TransformPass> = []
+    for spec in specs {
+        if contains_transform_pass(executed.view_of(), spec.pass) { return false }
+        if !transform_pass_prerequisites_satisfied(spec.prerequisites.view_of(), executed.view_of()) { return false }
+        executed.push(spec.pass)
+    }
+    true
+}
+
+pub fn transform_pass_plan_is_valid(passes: [TransformPass], config: TransformConfig) -> bool {
+    let expected: Vec<TransformPass> = []
+    for pass in transform_pass_order(config) {
+        if transform_pass_enabled(pass, config) { expected.push(pass) }
+    }
+    if passes.len() != expected.len() || passes.len() < 2u64 { return false }
+    for index in 0..passes.len() {
+        if passes[index] != expected[index] { return false }
+    }
+    true
+}
+
+test "declared pass order is executable and dependency checked" {
+    let config = TransformConfig {
+        rename: true,
+        data_encoding: true,
+        strings: true,
+        comparisons: true,
+        numbers: true,
+        booleans: true,
+        data_flow: true,
+        private_call_indirection: true,
+        flatten: true,
+        control_flow: true,
+        opaque_predicates: true,
+        virtualize: true,
+        anti_debug: true,
+        minify: true,
+    }
+    let specs = transform_pass_specs(config)
+    let passes = transform_pass_plan(config)
+    assert transform_pass_specs_are_valid(specs.view_of())
+    assert transform_pass_plan_is_valid(passes.view_of(), config)
+    assert passes[0] is .Analysis
+    assert passes[1] is .Rename
+    assert passes[passes.len() - 1u64] is .Validation
+}
+
+test "project passes depend on file validation and execute in declared order" {
+    let config = TransformConfig {
+        project_mode: true,
+        defer_virtualization: true,
+        virtualize: true,
+        minify: true,
+    }
+    let specs = transform_pass_specs(config)
+    let file_specs = transform_pass_specs_for_scope(config, .File)
+    let project_specs = transform_pass_specs_for_scope(config, .Project)
+    assert transform_pass_specs_are_valid(specs.view_of())
+    assert file_specs[file_specs.len() - 1u64].pass is .Validation
+    assert project_specs.len() == 4u64
+    assert project_specs[0].pass is .ProjectVirtualization
+    assert project_specs[0].prerequisites[0] is .Validation
+    assert project_specs[1].pass is .ProjectCleanup
+    assert project_specs[2].pass is .Minify
+    assert project_specs[3].pass is .ProjectValidation
+}
+
+test "project cleanup remains scheduled when whole-project virtualization is disabled" {
+    let config = TransformConfig { project_mode: true }
+    let project_specs = transform_pass_specs_for_scope(config, .Project)
+    assert project_specs.len() == 2u64
+    assert project_specs[0].pass is .ProjectCleanup
+    assert project_specs[1].pass is .ProjectValidation
+    assert project_specs[0].prerequisites[0] is .Validation
+}
+
+
+test "pass specifications reject a reordered dependency" {
+    let specs = transform_pass_specs(TransformConfig {})
+    let original = specs[1].clone()
+    let replacement = specs[2].clone()
+    specs[1] = replacement
+    specs[2] = original
+    assert !transform_pass_specs_are_valid(specs.view_of())
+}

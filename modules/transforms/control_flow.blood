@@ -179,7 +179,7 @@ priv fn transform_conditionals(
         let invert = !condition_is_negated &&
             ((seed % 2u64) + (serial % 2u64)) % 2u64 == 0u64
         let scrutinee = if invert {
-            let condition = ast_clone_flatten_expr(mut ast, children[0])
+            let condition = ast_clone_expression(mut ast, children[0])
             ast_add_generated(mut ast, .Unary, "", "!", [condition])
         } else {
             children[0]
@@ -331,7 +331,7 @@ priv fn transform_flattened(
                         message: "CFG branch has an invalid successor",
                     }
                 }
-                let condition = ast_clone_flatten_expr(mut ast, branch.children[0])
+                let condition = ast_clone_expression(mut ast, branch.children[0])
                 let then_value = ast_add_generated_leaf(
                     mut ast,
                     .Number,
@@ -360,7 +360,7 @@ priv fn transform_flattened(
                 } else {
                     block.syntax_node
                 }
-                let result = ast_clone_flatten_expr(mut ast, result_node)
+                let result = ast_clone_expression(mut ast, result_node)
                 let done = ast_add_generated(mut ast, .Break, "", "break", [result])
                 arm_body = ast_add_generated(mut ast, .Block, "", "", [done])
             } else if block.kind is .Statement {
@@ -377,7 +377,7 @@ priv fn transform_flattened(
                         message: "statement block has no dispatcher successor",
                     }
                 }
-                let statement = ast_clone_flatten_expr(mut ast, block.syntax_node)
+                let statement = ast_clone_expression(mut ast, block.syntax_node)
                 let lhs = ast_add_generated_leaf(mut ast, .Name, state_name)
                 let rhs = ast_add_generated_leaf(
                     mut ast,
@@ -432,7 +432,7 @@ priv fn transform_flattened(
             let body_children = ast.nodes[graph.conditional].children.clone()
             for child in body_children {
                 if !(ast.nodes[child].kind is .Let) { break }
-                replacement_children.push(ast_clone_flatten_expr(mut ast, child))
+                replacement_children.push(ast_clone_expression(mut ast, child))
             }
         }
         replacement_children.push(state_binding)
@@ -506,7 +506,7 @@ priv fn transform_while_loops(source: str, protected: [str]) -> (str, u64) fails
         {
             continue
         }
-        let condition = ast_clone_flatten_expr(mut ast, children[0])
+        let condition = ast_clone_expression(mut ast, children[0])
         let inverted = ast_add_generated(mut ast, .Unary, "", "!", [condition])
         let stop = ast_add_generated(mut ast, .Break, "", "break", [])
         let stop_block = ast_add_generated(mut ast, .Block, "", "", [stop])
@@ -518,7 +518,7 @@ priv fn transform_while_loops(source: str, protected: [str]) -> (str, u64) fails
             "",
             [inverted, stop_block, continue_block],
         )
-        let body = ast_clone_flatten_expr(mut ast, children[1])
+        let body = ast_clone_expression(mut ast, children[1])
         let loop_body = ast_add_generated(mut ast, .Block, "", "", [stop_if, body])
         let replacement = ast_add_generated(mut ast, .Loop, "", "", [loop_body])
         ast_replace_node(mut ast, node_id, replacement)

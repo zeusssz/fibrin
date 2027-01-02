@@ -1,0 +1,352 @@
+namespace fibrin
+
+pub fn obfuscate(
+    source: str,
+    seed: u64,
+    preserve: [str],
+) -> Obfuscation fails { FrontendError } {
+    obfuscate_with_config(
+        source,
+        seed,
+        preserve,
+        TransformConfig { rename: true, strings: true, numbers: true, control_flow: true },
+    )?
+}
+
+pub fn obfuscate_with_config(
+    source: str,
+    seed: u64,
+    preserve: [str],
+    config: TransformConfig,
+) -> Obfuscation fails { FrontendError } {
+    let string_key = reproducible_string_key(seed)
+    obfuscate_with_config_and_string_key(
+        source, seed, preserve, config, string_key.view_of(),
+    )?
+}
+
+priv fn transform_execute_pass(
+    spec: TransformPassSpec,
+    move result: Obfuscation,
+    move context: TransformContext,
+) -> (Obfuscation, TransformContext) fails { FrontendError } {
+    let source_before = result.text.clone()
+    let names = context.names.clone()
+    if spec.requires_fresh_analysis &&
+        context.revision.analysis_revision != context.revision.source_revision &&
+        !(spec.pass is .Analysis)
+    {
+        context.analysis = .Some(analyze_program_source(result.text.clone())?)
+        context.revision.analysis_revision = context.revision.source_revision
+    }
+
+    match spec.pass {
+        .Analysis => {
+            let analysis = analyze_program_source(result.text.clone())?
+            for node_index in 0..analysis.ast.nodes.len() {
+                if analysis.ast.nodes[node_index].kind is .Function { result.functions += 1u64 }
+            }
+            context.analysis = .Some(analysis)
+            context.revision.analysis_revision = context.revision.source_revision
+        }
+        .Rename => {
+            let analysis = if context.analysis is .Some(cached) {
+                cached.clone()
+            } else {
+                analyze_program_source(result.text.clone())?
+            }
+            let (output, changed, left, found_functions, symbol_mapping) =
+                rename_with_semantics(
+                    result.text.clone(),
+                    analysis.ast,
+                    analysis.semantic,
+                    context.preserve.view_of(),
+                    mut names,
+                    context.config.private_functions,
+                )?
+            result.text = output
+            result.renamed = changed
+            result.skipped = left
+            result.functions = found_functions
+            result.mapping = symbol_mapping
+            let renamed_ast = frontend_parse(result.text.clone())?
+            names = name_allocator(
+                renamed_ast,
+                context.seed,
+                context.config.name_strategy,
+                context.config.name_character_set,
+            )
+        }
+        .EncodeTables => {
+            let (output, encoded, helpers, integrity) =
+                transform_encoded_tables(result.text.clone(), context.seed, mut names)?
+            result.text = output
+            result.encoded_tables = encoded
+            result.integrity_checks += integrity
+            if helpers != "" {
+                result.text.push("\n")
+                result.text.push(helpers)
+            }
+        }
+        .EncodeImmutableLocals => {
+            let (output, encoded) =
+                transform_encoded_locals(result.text.clone(), context.seed, mut names)?
+            result.text = output
+            result.encoded_locals += encoded
+        }
+        .EncodeMutableLocals => {
+            let (output, encoded, xor_expressions) =
+                transform_encoded_mutable_locals(
+                    result.text.clone(),
+                    context.seed ^ 0x3c6ef372fe94f82bu64,
+                )?
+            result.text = output
+            result.encoded_locals += encoded
+            result.encoded_xor_expressions = xor_expressions
+        }
+        .Strings => {
+            let (output, count, bytes, integrity) = transform_strings_with_key(
+                result.text.clone(),
+                context.string_key.view_of(),
+                context.seed,
+                context.config.aggressive,
+                mut names,
+            )?
+            result.text = output
+            result.strings = count
+            result.string_bytes = bytes
+            result.integrity_checks += integrity
+        }
+        .Comparisons => {
+            let (output, count) = transform_comparisons(result.text.clone())?
+            result.text = output
+            result.comparison_expressions = count
+        }
+        .Numbers => {
+            let (output, count, expressions) = transform_numbers(
+                result.text.clone(), context.seed, context.config.expressions,
+            )?
+            result.text = output
+            result.numbers = count
+            result.number_expressions = expressions
+        }
+        .Booleans => {
+            let (output, count) = transform_boolean_expressions(result.text.clone(), context.seed)?
+            result.text = output
+            result.boolean_expressions = count
+        }
+        .DataFlow => {
+            let (output, operands, dependencies) =
+                transform_data_flow(result.text.clone(), mut names)?
+            result.text = output
+            result.data_flow_operands = operands
+            result.data_flow_dependencies = dependencies
+        }
+        .CallPlanning => {
+            let analysis = if context.analysis is .Some(cached) {
+                cached.clone()
+            } else {
+                analyze_program_source(result.text.clone())?
+            }
+            context.function_plans = plan_function_transformations(
+                analysis.clone(), context.seed, context.config,
+            )
+            context.protected_vm_functions = function_plan_vm_keys(
+                analysis.ast, context.function_plans.view_of(),
+            )
+            context.analysis = .Some(analysis)
+            context.revision.analysis_revision = context.revision.source_revision
+        }
+        .CallIndirection => {
+            let (output, count) = transform_private_calls(
+                result.text.clone(),
+                context.function_plans.view_of(),
+                mut names,
+            )?
+            result.text = output
+            result.indirect_calls = count
+        }
+        .FlattenControlFlow => {
+            let (
+                output,
+                flattened,
+                expressions,
+                statements,
+                skipped,
+                reasons,
+            ) = transform_flattened(
+                result.text.clone(),
+                context.seed,
+                mut names,
+                context.protected_vm_functions.view_of(),
+            )?
+            result.text = output
+            result.flattened_functions = flattened
+            result.expression_flattened_functions = expressions
+            result.statement_flattened_functions = statements
+            result.cfg_skipped = skipped
+            result.cfg_skip_reasons = reasons
+        }
+        .RestructureLoops => {
+            let (output, count) = transform_while_loops(
+                result.text.clone(), context.protected_vm_functions.view_of(),
+            )?
+            result.text = output
+            result.loops_restructured = count
+        }
+        .RestructureConditionals => {
+            let (output, count) = transform_conditionals(
+                result.text.clone(), context.seed,
+                context.protected_vm_functions.view_of(),
+            )?
+            result.text = output
+            result.control_flow = count
+        }
+        .OpaquePredicates => {
+            let (output, count) = transform_opaque_predicates(
+                result.text.clone(),
+                context.seed,
+                context.protected_vm_functions.view_of(),
+                mut names,
+            )?
+            result.text = output
+            result.opaque_predicates = count
+        }
+        .Virtualization => {
+            let (output, eligible, virtualized, skipped, report) =
+                transform_virtualization(result.text.clone(), context.seed, mut names)?
+            result.text = output
+            result.virtualization_eligible = eligible
+            result.virtualized = virtualized
+            result.virtualization_skipped = skipped
+            result.virtualization_report = report
+        }
+        .AntiDebug => {
+            let (output, count) = transform_anti_debug(result.text.clone(), mut names)?
+            result.text = output
+            result.anti_debug_checks = count
+        }
+        .Minify => {
+            result.text = fibrin.modules.source.compact_source(result.text.clone())?
+        }
+        .Validation => {
+            let _ = validate_generated_source(result.text.clone())?
+        }
+        _ => {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: 0u64,
+                message: "project-scoped pass reached the single-file executor",
+            }
+        }
+    }
+
+    if spec.invalidates_analysis && result.text != source_before {
+        context.revision.source_revision += 1u64
+        context.analysis = .None
+    }
+    context.names = names
+    (result, context)
+}
+
+pub fn obfuscate_with_config_and_string_key(
+    source: str,
+    seed: u64,
+    preserve: [str],
+    config: TransformConfig,
+    string_key: [u8],
+) -> Obfuscation fails { FrontendError } {
+    let all_specs = transform_pass_specs(config)
+    if !transform_pass_specs_are_valid(all_specs.view_of()) {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: 0u64,
+            message: "invalid transformation pass dependencies or execution order",
+        }
+    }
+    let file_specs = transform_pass_specs_for_scope(config, .File)
+    if !transform_pass_specs_are_valid(file_specs.view_of()) {
+        fail FrontendError {
+            kind: .Unsupported,
+            at: 0u64,
+            message: "invalid file transformation pass dependencies or execution order",
+        }
+    }
+
+    let initial_ast = frontend_parse(source.clone())?
+    let names = name_allocator(
+        initial_ast,
+        seed,
+        config.name_strategy,
+        config.name_character_set,
+    )
+    let context = TransformContext {
+        seed,
+        preserve: transform_context_copy_strings(preserve),
+        config,
+        string_key: transform_context_copy_bytes(string_key),
+        names,
+        function_plans: [],
+        protected_vm_functions: [],
+        revision: CoreContext {
+            source_revision: 0u64,
+            analysis_revision: std.u64.MAX,
+        },
+        analysis: .None,
+    }
+    let result = Obfuscation {
+        text: source.clone(),
+        mapping: "",
+        functions: 0u64,
+        renamed: 0u64,
+        skipped: 0u64,
+        unsupported_functions: 0u64,
+        strings: 0u64,
+        string_bytes: 0u64,
+        numbers: 0u64,
+        number_expressions: 0u64,
+        control_flow: 0u64,
+        boolean_expressions: 0u64,
+        comparison_expressions: 0u64,
+        data_flow_operands: 0u64,
+        data_flow_dependencies: 0u64,
+        encoded_locals: 0u64,
+        encoded_xor_expressions: 0u64,
+        encoded_tables: 0u64,
+        indirect_calls: 0u64,
+        integrity_checks: 0u64,
+        virtualization_eligible: 0u64,
+        virtualized: 0u64,
+        virtualization_skipped: 0u64,
+        virtualization_report: "",
+        opaque_predicates: 0u64,
+        anti_debug_checks: 0u64,
+        flattened_functions: 0u64,
+        expression_flattened_functions: 0u64,
+        statement_flattened_functions: 0u64,
+        cfg_skipped: 0u64,
+        cfg_skip_reasons: [],
+        loops_restructured: 0u64,
+    }
+
+    let completed: Vec<TransformPass> = []
+    let current_context = context
+    let current_result = result
+    for spec in file_specs {
+        if !transform_pass_prerequisites_satisfied(spec.prerequisites.view_of(), completed.view_of()) {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: 0u64,
+                message: "pass prerequisite was not executed before ${transform_pass_label(spec.pass)}",
+            }
+        }
+        let pass = spec.pass
+        let (next_result, next_context) = transform_execute_pass(
+            spec, move current_result, move current_context,
+        )?
+        current_result = next_result
+        current_context = next_context
+        completed.push(pass)
+    }
+    current_result
+}

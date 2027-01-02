@@ -1,0 +1,15 @@
+namespace fibrin
+
+@derive(Copy, Eq)
+pub enum FrontendError.Kind {
+    Lex
+    Delimiter
+    Unsupported
+}
+
+pub struct FrontendError {
+    pub kind: FrontendError.Kind
+    pub at: u64
+    pub message: str
+}
+

@@ -1,0 +1,212 @@
+namespace fibrin
+
+priv fn semantic_function_reference_is_unmodeled_call(
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+    node_id: u64,
+) -> bool {
+    if !(symbol.kind is .Function) || node_id >= ast.nodes.len() { return false }
+    let node = ast.nodes[node_id]
+    if !(node.kind is .Name) || node.name != symbol.name ||
+        ast_namespace_at(ast, node.span.lo) != ast_namespace_at(ast, symbol.span.lo)
+    { return false }
+    let declarations: u64 = 0u64
+    for candidate in model.symbols {
+        if candidate.kind is .Function && candidate.name == symbol.name &&
+            ast_namespace_at(ast, candidate.span.lo) == ast_namespace_at(ast, symbol.span.lo)
+        { declarations += 1u64 }
+    }
+    if declarations != 1u64 { return false }
+    for reference in model.references {
+        if reference.node == node_id { return reference.symbol == symbol.id }
+    }
+    let current = node_id
+    let parent_id = ast.nodes[current].parent
+    while parent_id < ast.nodes.len() && ast.nodes[parent_id].kind is .Tuple &&
+        ast.nodes[parent_id].children.len() == 1u64 &&
+        ast.nodes[parent_id].children[0] == current
+    {
+        current = parent_id
+        parent_id = ast.nodes[current].parent
+    }
+    if parent_id != std.u64.MAX && parent_id < ast.nodes.len() {
+        let parent = ast.nodes[parent_id]
+        if parent.kind is .Call && parent.children.len() > 0u64 && parent.children[0] == current {
+            return true
+        }
+    }
+    let token_index = ast_token_index(ast, node.span)
+    if token_index is .None { return false }
+    let next_index = token_index.unwrap_or(0u64) + 1u64
+    next_index < ast.tokens.len() && is_punct(ast.source, ast.tokens[next_index], "(")
+}
+
+priv fn semantic_function_call_token_matches(
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+    token_index: u64,
+) -> bool {
+    if !(symbol.kind is .Function) || token_index >= ast.tokens.len() { return false }
+    let token = ast.tokens[token_index]
+    if !(token.kind is .Word) || token_text(ast.source, token) != symbol.name ||
+        token.lo == symbol.span.lo && token.hi == symbol.span.hi ||
+        ast_namespace_at(ast, token.lo) != ast_namespace_at(ast, symbol.span.lo) ||
+        token_index + 1u64 >= ast.tokens.len() ||
+        !is_punct(ast.source, ast.tokens[token_index + 1u64], "(")
+    { return false }
+    if token_index > 0u64 && is_punct(ast.source, ast.tokens[token_index - 1u64], ".") {
+        return false
+    }
+    let declarations: u64 = 0u64
+    for candidate in model.symbols {
+        if candidate.kind is .Function && candidate.name == symbol.name &&
+            ast_namespace_at(ast, candidate.span.lo) == ast_namespace_at(ast, symbol.span.lo)
+        { declarations += 1u64 }
+    }
+    if declarations != 1u64 { return false }
+    for reference in model.references {
+        if reference.span.lo == token.lo && reference.span.hi == token.hi {
+            return false
+        }
+    }
+    true
+}
+
+priv fn semantic_function_has_reference(
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+) -> bool {
+    if semantic_symbol_has_reference(model, symbol.id) { return true }
+    if !(symbol.kind is .Function) { return false }
+    for token_index in 0..ast.tokens.len() {
+        if semantic_function_call_token_matches(ast, model, symbol, token_index) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn semantic_generic_type_token_is_reference(
+    ast: Ast,
+    function: u64,
+    token_index: u64,
+    name: str,
+) -> bool {
+    let token = ast.tokens[token_index]
+    if !(token.kind is .Word) || token_text(ast.source, token) != name ||
+        semantic_type_token_is_qualified(ast, token_index)
+    { return false }
+    for node_id in 0..ast.nodes.len() {
+        let node = ast.nodes[node_id]
+        if !(node.kind is .Type) || ast_enclosing_function(ast, node_id) != function ||
+            token.lo < node.span.lo || token.hi > node.span.hi
+        { continue }
+        return true
+    }
+    false
+}
+
+priv fn semantic_token_is_namespace_component(ast: Ast, token: Token) -> bool {
+    for node in ast.nodes {
+        if node.kind is .Namespace && token.lo >= node.span.lo && token.hi <= node.span.hi {
+            return true
+        }
+    }
+    false
+}
+
+priv fn semantic_token_is_member_component(ast: Ast, token: Token) -> bool {
+    for token_index in 1u64..ast.tokens.len() {
+        let current = ast.tokens[token_index]
+        if current.lo == token.lo && current.hi == token.hi {
+            return is_punct(ast.source, ast.tokens[token_index - 1u64], ".")
+        }
+    }
+    false
+}
+
+priv fn semantic_symbol_is_safe_to_rename(
+    source: str,
+    ast: Ast,
+    model: SemanticModel,
+    symbol: AstSymbol,
+) -> bool {
+    let local_symbol = symbol.kind is .Local || symbol.kind is .Parameter ||
+        symbol.kind is .Pattern || symbol.kind is .Generic
+    let function = ast_enclosing_function(ast, symbol.declaration)
+    let lo: u64 = 0
+    let hi = source.len()
+    if function != std.u64.MAX {
+        if symbol.kind is .Parameter && !(ast.nodes[function].visibility is .Private) {
+            return false
+        }
+        lo = ast.nodes[function].span.lo
+        hi = ast.nodes[function].span.hi
+    } else if symbol.kind is .Field || symbol.kind is .Variant {
+        let owner = ast.nodes[symbol.declaration].parent
+        if owner == std.u64.MAX || owner >= ast.nodes.len() ||
+            !(ast.nodes[owner].visibility is .Private) ||
+            (symbol.kind is .Field && !(ast.nodes[owner].kind is .Struct)) ||
+            (symbol.kind is .Variant && !(ast.nodes[owner].kind is .Enum))
+        { return false }
+    } else if (symbol.kind is .Function || symbol.kind is .Type ||
+        symbol.kind is .Constant) && symbol.visibility is .Private {
+    } else {
+        return false
+    }
+    let symbol_namespace = ast_namespace_at(ast, symbol.span.lo)
+    let namespace_scoped_symbol = symbol.kind is .Function || symbol.kind is .Type ||
+        symbol.kind is .Constant || symbol.kind is .Field || symbol.kind is .Variant
+    for token_index in 0..ast.tokens.len() {
+        let token = ast.tokens[token_index]
+        if token.lo < lo || token.hi > hi || !(token.kind is .Word) ||
+            token_text(source, token) != symbol.name
+        { continue }
+        if semantic_token_is_namespace_component(ast, token) ||
+            (local_symbol && semantic_token_is_member_component(ast, token))
+        { continue }
+        if namespace_scoped_symbol && ast_namespace_at(ast, token.lo) != symbol_namespace {
+            continue
+        }
+        if semantic_token_is_modeled(ast, model, token) { continue }
+        if symbol.kind is .Generic && function != std.u64.MAX &&
+            semantic_generic_type_token_is_reference(ast, function, token_index, symbol.name)
+        { continue }
+        let is_unmodeled_call = false
+        if symbol.kind is .Function {
+            for node_id in 0..ast.nodes.len() {
+                let node = ast.nodes[node_id]
+                if node.span.lo == token.lo && node.span.hi == token.hi &&
+                    semantic_function_reference_is_unmodeled_call(ast, model, symbol, node_id)
+                {
+                    is_unmodeled_call = true
+                    break
+                }
+            }
+        }
+        if !is_unmodeled_call { return false }
+    }
+    if function != std.u64.MAX {
+        for token in ast.tokens {
+            if token.kind is .String && token.interpolated &&
+                token.lo >= lo && token.hi <= hi
+            {
+                for node_id in 0..ast.nodes.len() {
+                    let embedded = ast.nodes[node_id]
+                    if embedded.span.lo < token.lo || embedded.span.hi > token.hi { continue }
+                    if embedded.kind is .Name && embedded.name == symbol.name &&
+                        !semantic_node_has_reference(model, node_id)
+                    { return false }
+                    if embedded.kind is .Opaque &&
+                        source[embedded.span.lo..embedded.span.hi].contains(symbol.name)
+                    { return false }
+                }
+            }
+        }
+    }
+    true
+}
+

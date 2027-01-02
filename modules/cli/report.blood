@@ -1,0 +1,145 @@
+namespace fibrin
+
+pub fn cli_format_obfuscation_report(
+    seed: u64,
+    seed_source: str,
+    input_bytes: u64,
+    output_bytes: u64,
+    functions: u64,
+    renamed: u64,
+    preserved: u64,
+    strings: u64,
+    string_bytes: u64,
+    integrity_checks: u64,
+    numbers: u64,
+    number_expressions: u64,
+    booleans: u64,
+    comparisons: u64,
+    data_flow_operands: u64,
+    data_flow_dependencies: u64,
+    encoded_locals: u64,
+    encoded_xor_expressions: u64,
+    encoded_tables: u64,
+    indirect_calls: u64,
+    virtualization_eligible: u64,
+    virtualized: u64,
+    virtualization_skipped: u64,
+    virtualization_report: str,
+    opaque_predicates: u64,
+    anti_debug_checks: u64,
+    conditionals: u64,
+    loops: u64,
+    flattened: u64,
+    expression_flattened: u64,
+    statement_flattened: u64,
+    cfg_skipped: u64,
+    skip_reasons: [str],
+) -> str {
+    let report: str = ""
+    report.push("Build\n")
+    report.push("  Seed: ${seed} (${seed_source})\n")
+    report.push("  Input: ${input_bytes} bytes\n")
+    report.push("  Output: ${output_bytes} bytes\n")
+    report.push("  Functions analyzed: ${functions}\n")
+    report.push("\nRenaming\n")
+    report.push("  Declarations renamed: ${renamed}\n")
+    report.push("  Preserved or unresolved bindings: ${preserved}\n")
+    report.push("\nStrings and integrity\n")
+    report.push("  Strings encoded: ${strings} (${string_bytes} bytes)\n")
+    report.push("  Integrity checks emitted: ${integrity_checks}\n")
+    report.push("\nConstants and data\n")
+    report.push("  Numeric literals: ${numbers}\n")
+    report.push("  Numeric expression forms: ${number_expressions}\n")
+    report.push("  Boolean expressions: ${booleans}\n")
+    report.push("  Comparisons: ${comparisons}\n")
+    report.push("  Data-flow operand blocks: ${data_flow_operands}\n")
+    report.push("  Data-flow dependency blocks: ${data_flow_dependencies}\n")
+    report.push("  Encoded integer storage slots: ${encoded_locals}\n")
+    report.push("  Encoded XOR expressions: ${encoded_xor_expressions}\n")
+    report.push("  Encoded lookup tables: ${encoded_tables}\n")
+    report.push("\nCalls and control flow\n")
+    report.push("  Indirect call sites: ${indirect_calls}\n")
+    report.push("  Flattened functions: ${flattened}\n")
+    report.push("    Expression CFGs: ${expression_flattened}\n")
+    report.push("    Statement CFGs: ${statement_flattened}\n")
+    report.push("  Loops restructured: ${loops}\n")
+    report.push("  Conditionals restructured: ${conditionals}\n")
+    report.push("  CFG functions skipped: ${cfg_skipped}\n")
+    report.push("\nVM and hardening\n")
+    report.push("  Virtualized functions: ${virtualized}/${virtualization_eligible} eligible\n")
+    report.push("  VM candidates skipped: ${virtualization_skipped}\n")
+    report.push("  Opaque predicates: ${opaque_predicates}\n")
+    report.push("  Anti-debug checks: ${anti_debug_checks}\n")
+    if virtualization_report != "" {
+        report.push("\nVM decisions\n")
+        report.push(virtualization_report)
+        if !report.ends_with("\n") { report.push("\n") }
+    }
+    if skip_reasons.len() > 0u64 {
+        report.push("\nSkipped transformations\n")
+        for reason in skip_reasons { report.push("  CFG flattening: ${reason}\n") }
+    }
+    report
+}
+
+pub fn cli_format_project_report(
+    seed: u64,
+    seed_source: str,
+    source_files: u64,
+    source_bytes: u64,
+    generated_bytes: u64,
+    functions_analyzed: u64,
+    preserved_bindings: u64,
+    renamed: u64,
+    strings: u64,
+    string_bytes: u64,
+    numbers: u64,
+    number_expressions: u64,
+    booleans: u64,
+    comparisons: u64,
+    data_flow_operands: u64,
+    data_flow_dependencies: u64,
+    encoded_locals: u64,
+    encoded_xor_expressions: u64,
+    encoded_tables: u64,
+    indirect_calls: u64,
+    integrity_checks: u64,
+    virtualization_eligible: u64,
+    virtualized: u64,
+    virtualization_skipped: u64,
+    virtualization_report: str,
+    opaque_predicates: u64,
+    anti_debug_checks: u64,
+    conditionals: u64,
+    loops: u64,
+    flattened: u64,
+    expression_flattened: u64,
+    statement_flattened: u64,
+    cfg_skipped: u64,
+    skip_reasons: [str],
+) -> str {
+    let report: str = ""
+    report.push("Project build\n")
+    report.push("  Seed: ${seed} (${seed_source})\n")
+    report.push("  Blood source files: ${source_files}\n")
+    report.push("  Input source bytes: ${source_bytes}\n")
+    report.push("  Generated source bytes: ${generated_bytes}\n")
+    report.push("  Functions analyzed: ${functions_analyzed}\n")
+    report.push("\nRenaming\n  Declarations renamed: ${renamed}\n  Preserved or unresolved local bindings: ${preserved_bindings}\n")
+    report.push("\nStrings and integrity\n  Strings encoded: ${strings} (${string_bytes} bytes)\n  Integrity checks: ${integrity_checks}\n")
+    report.push("\nConstants and data\n")
+    report.push("  Numeric literals: ${numbers}\n  Numeric expression forms: ${number_expressions}\n  Boolean expressions: ${booleans}\n  Comparisons: ${comparisons}\n")
+    report.push("  Data-flow operand blocks: ${data_flow_operands}\n  Data-flow dependency blocks: ${data_flow_dependencies}\n")
+    report.push("  Encoded integer storage slots: ${encoded_locals}\n  Encoded XOR expressions: ${encoded_xor_expressions}\n  Encoded lookup tables: ${encoded_tables}\n")
+    report.push("\nCalls and control flow\n  Indirect call sites: ${indirect_calls}\n  Flattened functions: ${flattened}\n")
+    report.push("    Expression CFGs: ${expression_flattened}\n    Statement CFGs: ${statement_flattened}\n")
+    report.push("  Loops restructured: ${loops}\n  Conditionals restructured: ${conditionals}\n  CFG functions skipped: ${cfg_skipped}\n")
+    report.push("\nVM and hardening\n  Virtualized functions: ${virtualized}/${virtualization_eligible} eligible\n  VM candidates skipped: ${virtualization_skipped}\n")
+    report.push("  Opaque predicates: ${opaque_predicates}\n  Anti-debug checks: ${anti_debug_checks}\n")
+    if virtualization_report != "" { report.push("\nVM decisions\n${virtualization_report}\n") }
+    if skip_reasons.len() > 0u64 {
+        report.push("\nSkipped transformations\n")
+        for reason in skip_reasons { report.push("  CFG flattening: ${reason}\n") }
+    }
+    report
+}

@@ -32,8 +32,6 @@ priv fn vm_physical_register(
 }
 
 priv fn vm_seed_fold(seed: u64, modulus: u64, first_multiplier: u64, second_multiplier: u64) -> u64 {
-    // Fold both halves of the caller's u64 seed into a bounded state without
-    // overflowing Blood's checked integer arithmetic.
     let span = modulus - 1u64
     let low = seed % span
     let high = (seed / span) % span
@@ -52,8 +50,6 @@ priv fn vm_function_encoding_seed(
     let end_component = (source_end % 1000033u64) * 2u64
     let offset = (start_component + end_component + 2u64) % modulus
     let derived = (vm_seed_fold(seed, modulus, 48271u64, 69621u64) + offset) % modulus
-    // The low seed bit selects the emitted dispatcher shape. Preserve it
-    // explicitly after mixing the full seed and function source span.
     if derived % 2u64 == seed % 2u64 { derived }
     else if derived + 1u64 < modulus { derived + 1u64 }
     else { derived - 1u64 }
@@ -69,7 +65,6 @@ priv fn vm_namespace_encoding_seed(seed: u64, module_name: str) -> u64 {
 }
 
 priv fn vm_opcode_permutation(seed: u64) -> Vec<u64> {
-    // A complete seeded permutation feeds the sparse namespace dispatcher.
     let mapping: Vec<u64> = []
     for opcode in 0..fibrin.modules.vm.vm_opcode_count() { mapping.push(opcode) }
     let modulus = 2147483646u64
@@ -142,13 +137,7 @@ priv fn vm_opcode_mapping_text(seed: u64, dispatch_order: [u64]) -> str {
 priv fn vm_stream_stride(seed: u64) -> u64 {
     let modulus = 2147483647u64
     let folded = vm_seed_fold(seed, modulus, 69621u64, 48271u64)
-    // Carry a two-bit algorithm selector without adding another visible
-    // parameter to every encoded record. The modulus is odd, so align then
-    // correct the single possible out-of-range value.
     let selected = (folded - folded % 4u64) + seed % 4u64
-    // Keep the selector in the low two bits, but never emit a zero stride:
-    // stream family zero uses the stride as its position multiplier, so zero
-    // would collapse every position to the same mask.
     if selected == 0u64 { 4u64 }
     else if selected >= modulus { selected - 4u64 }
     else { selected }
@@ -221,8 +210,6 @@ priv fn vm_encoded_operand(
 }
 
 priv fn vm_instruction_order(seed: u64, count: u64) -> Vec<u64> {
-    // Physical slot zero remains the entry point. All other logical instructions
-    // are shuffled independently for each function encoding seed.
     let order: Vec<u64> = []
     for i in 0..count { order.push(i) }
     if count <= 2u64 { return order }
@@ -257,15 +244,11 @@ priv fn vm_instruction_positions(order: [u64], count: u64) -> Vec<u64> {
 }
 
 priv fn vm_record_width(seed: u64) -> u64 {
-    // Record widths vary by function. Widths above five carry decoy slots.
     let selector = vm_seed_fold(seed ^ 1380011587u64, 2147483646u64, 48271u64, 69621u64)
     5u64 + selector % 3u64
 }
 
 priv fn vm_record_layout(seed: u64) -> Vec<u64> {
-    // Each function gets a deterministic permutation of the record slots.
-    // Five slots carry opcode, A, B, C, and successor; any remaining slots are
-    // decoys. The runtime embeds only this function's selected offsets.
     let width = vm_record_width(seed)
     let slots: Vec<u64> = []
     for field in 0..width { slots.push(field) }
@@ -299,8 +282,6 @@ priv fn vm_encode_words(program: VmProgram, seed: u64) -> Vec<u64> {
     let record_width = vm_record_width(seed)
     let layout = vm_record_layout(seed)
     let output = Vec.filled<u64>(instruction_count * record_width, 0u64)
-    // Fill unused physical slots with independent deterministic decoys before
-    // writing the five semantic fields for each instruction.
     for position in 0..output.len() {
         output[position] = vm_stream_key(key, stride, 3000000000u64 + position)
     }
@@ -426,8 +407,6 @@ priv fn vm_decode_words(
     }
     let order = vm_instruction_order(seed, instruction_count)
     let layout = vm_record_layout(seed)
-    // Every unused slot is a keyed decoy, not ignored padding. Reject changes
-    // to these words as well as changes to the semantic instruction fields.
     for physical in 0..instruction_count {
         let word = physical * record_width
         for slot in 0..record_width {

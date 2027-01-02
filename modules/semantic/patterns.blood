@@ -1,0 +1,206 @@
+namespace fibrin
+
+priv struct SemanticPatternBinding {
+    name: str
+    span: AstSpan
+    shorthand_field: str
+}
+
+priv fn semantic_push_pattern_binding(
+    ast: Ast,
+    token_index: u64,
+    shorthand_field: str,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    let token = ast.tokens[token_index]
+    let name = token_text(ast.source, token).to_owned()
+    if name == "_" || name == "true" || name == "false" { return }
+    bindings.push(SemanticPatternBinding {
+        name,
+        span: ast_span(token.lo, token.hi),
+        shorthand_field: shorthand_field.clone(),
+    })
+}
+
+priv fn semantic_collect_struct_pattern_bindings(
+    ast: Ast,
+    from: u64,
+    to: u64,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    let segment_start = from
+    let token_index = from
+    while token_index < to {
+        let token = ast.tokens[token_index]
+        if is_punct(ast.source, token, "(") || is_punct(ast.source, token, "[") ||
+            is_punct(ast.source, token, "{")
+        {
+            let close = ast.pairs[token_index]
+            if close != std.u64.MAX && close < to {
+                token_index = close + 1u64
+                continue
+            }
+        }
+        if is_punct(ast.source, token, ",") {
+            semantic_collect_struct_pattern_segment(
+                ast, segment_start, token_index, mut bindings,
+            )
+            segment_start = token_index + 1u64
+        }
+        token_index += 1u64
+    }
+    semantic_collect_struct_pattern_segment(ast, segment_start, to, mut bindings)
+}
+
+priv fn semantic_collect_struct_pattern_segment(
+    ast: Ast,
+    from: u64,
+    to: u64,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    if from >= to { return }
+    let colon = for token_index in from..to {
+        let token = ast.tokens[token_index]
+        if is_punct(ast.source, token, "(") || is_punct(ast.source, token, "[") ||
+            is_punct(ast.source, token, "{")
+        {
+            let close = ast.pairs[token_index]
+            if close != std.u64.MAX && close < to {
+                token_index = close + 1u64
+                continue
+            }
+        }
+        if is_punct(ast.source, token, ":") { break token_index }
+    } else { std.u64.MAX }
+    if colon != std.u64.MAX {
+        semantic_collect_pattern_bindings(ast, colon + 1u64, to, mut bindings)
+    } else if to == from + 1u64 && ast.tokens[from].kind is .Word {
+        semantic_push_pattern_binding(
+            ast, from, token_text(ast.source, ast.tokens[from]).to_owned(), mut bindings,
+        )
+    }
+}
+
+priv fn semantic_collect_pattern_segment(
+    ast: Ast,
+    from: u64,
+    to: u64,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    if from >= to { return }
+    let first = ast.tokens[from]
+    if (is_punct(ast.source, first, "(") || is_punct(ast.source, first, "[")) &&
+        ast.pairs[from] == to - 1u64
+    {
+        semantic_collect_pattern_bindings(ast, from + 1u64, to - 1u64, mut bindings)
+        return
+    }
+    if is_punct(ast.source, first, ".") {
+        let payload_open = for token_index in from + 1u64..to {
+            if is_punct(ast.source, ast.tokens[token_index], "(") ||
+                is_punct(ast.source, ast.tokens[token_index], "{")
+            { break token_index }
+        } else { std.u64.MAX }
+        if payload_open != std.u64.MAX && payload_open < ast.pairs.len() {
+            let payload_close = ast.pairs[payload_open]
+            if payload_close != std.u64.MAX && payload_close < to {
+                if is_punct(ast.source, ast.tokens[payload_open], "(") {
+                    semantic_collect_pattern_bindings(
+                        ast, payload_open + 1u64, payload_close, mut bindings,
+                    )
+                } else if is_punct(ast.source, ast.tokens[payload_open], "{") {
+                    semantic_collect_struct_pattern_bindings(
+                        ast, payload_open + 1u64, payload_close, mut bindings,
+                    )
+                }
+            }
+        }
+        return
+    }
+    if first.kind is .Word {
+        let fields_open = for token_index in from + 1u64..to {
+            if is_punct(ast.source, ast.tokens[token_index], "{") { break token_index }
+        } else { std.u64.MAX }
+        if fields_open != std.u64.MAX && fields_open < ast.pairs.len() {
+            let fields_close = ast.pairs[fields_open]
+            if fields_close != std.u64.MAX && fields_close == to - 1u64 {
+                semantic_collect_struct_pattern_bindings(
+                    ast, fields_open + 1u64, fields_close, mut bindings,
+                )
+                return
+            }
+        }
+    }
+    if to == from + 1u64 && first.kind is .Word {
+        semantic_push_pattern_binding(ast, from, "", mut bindings)
+    }
+}
+
+priv fn semantic_collect_pattern_bindings(
+    ast: Ast,
+    from: u64,
+    to: u64,
+    mut bindings: Vec<SemanticPatternBinding>,
+) {
+    let segment_start = from
+    let token_index = from
+    while token_index < to {
+        let token = ast.tokens[token_index]
+        if is_punct(ast.source, token, "(") || is_punct(ast.source, token, "[") ||
+            is_punct(ast.source, token, "{")
+        {
+            let close = ast.pairs[token_index]
+            if close != std.u64.MAX && close < to {
+                token_index = close + 1u64
+                continue
+            }
+        }
+        if is_punct(ast.source, token, ",") {
+            semantic_collect_pattern_segment(ast, segment_start, token_index, mut bindings)
+            segment_start = token_index + 1u64
+        }
+        token_index += 1u64
+    }
+    semantic_collect_pattern_segment(ast, segment_start, to, mut bindings)
+}
+
+priv fn semantic_pattern_bindings(ast: Ast, span: AstSpan) -> Vec<SemanticPatternBinding> {
+    let from = std.u64.MAX
+    let to: u64 = 0u64
+    for token_index in 0..ast.tokens.len() {
+        let token = ast.tokens[token_index]
+        if token.lo < span.lo || token.hi > span.hi { continue }
+        if from == std.u64.MAX { from = token_index }
+        to = token_index + 1u64
+    }
+    let bindings: Vec<SemanticPatternBinding> = []
+    if from != std.u64.MAX {
+        semantic_collect_pattern_bindings(ast, from, to, mut bindings)
+    }
+    bindings
+}
+
+priv fn semantic_add_pattern_symbols(
+    ast: Ast,
+    span: AstSpan,
+    declaration: u64,
+    scope: u64,
+    visible_from: u64,
+    mut model: SemanticModel,
+) {
+    for binding in semantic_pattern_bindings(ast, span) {
+        let symbol = semantic_add_symbol(
+            mut model,
+            binding.name,
+            declaration,
+            binding.span,
+            scope,
+            visible_from,
+            .Pattern,
+            .Private,
+        )
+        if binding.shorthand_field != "" {
+            model.symbols[symbol].pattern_field = binding.shorthand_field
+        }
+    }
+}

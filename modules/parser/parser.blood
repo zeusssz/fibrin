@@ -1,0 +1,1160 @@
+namespace fibrin
+
+priv struct AstParser {
+    priv source: str
+    priv tokens: Vec<Token>
+    priv pairs: Vec<u64>
+    priv nodes: Vec<AstNode>
+    priv pos: u64
+}
+
+priv fn ast_span(lo: u64, hi: u64) -> AstSpan {
+    AstSpan { lo, hi }
+}
+
+priv fn ast_text(parser: AstParser, at: u64) -> str {
+    if at >= parser.tokens.len() { return "" }
+    token_text(parser.source, parser.tokens[at])
+}
+
+priv fn ast_is_word(parser: AstParser, at: u64, text: str) -> bool {
+    at < parser.tokens.len() && is_word(parser.source, parser.tokens[at], text)
+}
+
+priv fn ast_is_punct(parser: AstParser, at: u64, text: str) -> bool {
+    at < parser.tokens.len() && is_punct(parser.source, parser.tokens[at], text)
+}
+
+priv fn ast_add(
+    mut parser: AstParser,
+    kind: AstKind,
+    span: AstSpan,
+    name: str,
+    op: str,
+    move children: Vec<u64>,
+) -> u64 {
+    let id = parser.nodes.len()
+    parser.nodes.push(AstNode { kind, span, name_span: span, name: name.clone(), op: op.clone(), children })
+    for child in parser.nodes[id].children {
+        if child < id { parser.nodes[child].parent = id }
+    }
+    id
+}
+
+priv fn ast_child(mut parser: AstParser, kind: AstKind, span: AstSpan, name: str) -> u64 {
+    ast_add(mut parser, kind, span, name, "", [])
+}
+
+
+priv fn ast_skip_group(parser: AstParser, at: u64, limit: u64) -> u64 {
+    if (ast_is_punct(parser, at, "(") || ast_is_punct(parser, at, "[") ||
+        ast_is_punct(parser, at, "{"))
+    {
+        let close = parser.pairs[at]
+        if close != std.u64.MAX && close < limit { return close + 1 }
+    }
+    at + 1
+}
+
+priv fn ast_find_word(parser: AstParser, from: u64, limit: u64, word: str) -> Option<u64> {
+    let i = from
+    while i < limit {
+        if ast_is_word(parser, i, word) { return .Some(i) }
+        if ast_is_punct(parser, i, "(") || ast_is_punct(parser, i, "[") ||
+            ast_is_punct(parser, i, "{")
+        {
+            i = ast_skip_group(parser, i, limit)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn ast_find_punct(parser: AstParser, from: u64, limit: u64, punct: str) -> Option<u64> {
+    let i = from
+    while i < limit {
+        if ast_is_punct(parser, i, punct) { return .Some(i) }
+        if ast_is_punct(parser, i, "(") || ast_is_punct(parser, i, "[") ||
+            ast_is_punct(parser, i, "{")
+        { i = ast_skip_group(parser, i, limit) }
+        else { i += 1 }
+    }
+    .None
+}
+
+priv fn ast_find_body(parser: AstParser, from: u64, limit: u64) -> Option<u64> {
+    let i = from
+    while i < limit {
+        if ast_is_punct(parser, i, ";") { return .None }
+        if ast_is_punct(parser, i, "{") {
+            if i > from && (ast_is_word(parser, i - 1, "needs") ||
+                ast_is_word(parser, i - 1, "fails") ||
+                ast_is_word(parser, i - 1, "ensures") ||
+                ast_is_word(parser, i - 1, "requires"))
+            {
+                i = ast_skip_group(parser, i, limit)
+                continue
+            }
+            return .Some(i)
+        }
+        if ast_is_punct(parser, i, "(") || ast_is_punct(parser, i, "[") {
+            i = ast_skip_group(parser, i, limit)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn ast_split_segments(parser: AstParser, from: u64, to: u64, separator: str) -> Vec<(u64, u64)> {
+    let segments: Vec<(u64, u64)> = []
+    let start = from
+    let i = from
+    while i < to {
+        if ast_is_punct(parser, i, separator) {
+            segments.push((start, i))
+            start = i + 1
+            i += 1
+        } else if ast_is_punct(parser, i, "(") || ast_is_punct(parser, i, "[") ||
+            ast_is_punct(parser, i, "{")
+        {
+            i = ast_skip_group(parser, i, to)
+        } else {
+            i += 1
+        }
+    }
+    if start < to { segments.push((start, to)) }
+    segments
+}
+
+priv fn ast_name_at(parser: AstParser, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i < to {
+        if parser.tokens[i].kind is .Word &&
+            !ast_is_word(parser, i, "mut") && !ast_is_word(parser, i, "move")
+        {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ast_add_type(mut parser: AstParser, from: u64, to: u64) -> Option<u64> {
+    if from >= to { return .None }
+    let span = ast_span(parser.tokens[from].lo, parser.tokens[to - 1].hi)
+    let text = parser.source[span.lo..span.hi].clone()
+    .Some(ast_child(mut parser, .Type, span, text))
+}
+
+priv fn ast_parse_params(mut parser: AstParser, open: u64, close: u64) -> Vec<u64> {
+    let params: Vec<u64> = []
+    let segments = ast_split_segments(parser, open + 1, close, ",")
+    for (from, to) in segments {
+        if from >= to { continue }
+        let colon_at = std.u64.MAX
+        let i = from
+        while i < to {
+            if ast_is_punct(parser, i, ":") { colon_at = i; break }
+            if ast_is_punct(parser, i, "(") || ast_is_punct(parser, i, "[") {
+                i = ast_skip_group(parser, i, to)
+            } else { i += 1 }
+        }
+        let name_end = if colon_at == std.u64.MAX { to } else { colon_at }
+        let name_at = ast_name_at(parser, from, name_end)
+        if name_at is .None { continue }
+        let ni = name_at.unwrap_or(from)
+        let span = ast_span(parser.tokens[from].lo, parser.tokens[to - 1].hi)
+        let mode = if ast_is_word(parser, from, "mut") { "mut" }
+            else if ast_is_word(parser, from, "move") { "move" }
+            else { "" }
+        let children: Vec<u64> = []
+        let type_start = if colon_at == std.u64.MAX { to } else { colon_at + 1 }
+        if ast_add_type(mut parser, type_start, to) is .Some(type_id) { children.push(type_id) }
+        let parameter = ast_add(mut parser, .Parameter, span, ast_text(parser, ni), "", move children)
+        parser.nodes[parameter].parameter_mode = mode
+        parser.nodes[parameter].name_span = ast_span(parser.tokens[ni].lo, parser.tokens[ni].hi)
+        params.push(parameter)
+    }
+    params
+}
+
+priv fn ast_parse_generics(mut parser: AstParser, open: u64, close: u64) -> Vec<u64> {
+    let generics: Vec<u64> = []
+    for (from, to) in ast_split_segments(parser, open + 1, close, ",") {
+        let name = ast_name_at(parser, from, to)
+        if name is .None { continue }
+        let ni = name.unwrap_or(from)
+        generics.push(ast_child(
+            mut parser,
+            .GenericParameter,
+            ast_span(parser.tokens[from].lo, parser.tokens[to - 1].hi),
+            ast_text(parser, ni),
+        ))
+        parser.nodes[generics[generics.len() - 1]].name_span =
+            ast_span(parser.tokens[ni].lo, parser.tokens[ni].hi)
+    }
+    generics
+}
+
+priv fn ast_parse_function(
+    mut parser: AstParser,
+    keyword: u64,
+    limit: u64,
+    attributes: Vec<u64>,
+    visibility: AstVisibility,
+) -> Option<(u64, u64)> {
+    let name_at = keyword + 1
+    if name_at >= limit || !(parser.tokens[name_at].kind is .Word) { return .None }
+    let name_end = name_at + 1
+    let mut_end = name_end
+    while mut_end + 1 < limit && ast_is_punct(parser, mut_end, ".") &&
+        parser.tokens[mut_end + 1].kind is .Word
+    {
+        mut_end += 2
+    }
+    let name = parser.source[parser.tokens[name_at].lo..parser.tokens[mut_end - 1].hi].clone()
+    let params_open = if ast_is_punct(parser, mut_end, "<") {
+        let close_angle = ast_find_punct(parser, mut_end + 1, limit, ">")
+        if close_angle is .None { return .None }
+        close_angle.unwrap_or(mut_end) + 1
+    } else { mut_end }
+    let generics = if params_open != mut_end {
+        ast_parse_generics(mut parser, mut_end, params_open - 1)
+    } else { [] }
+    if !ast_is_punct(parser, params_open, "(") { return .None }
+    let params_close = parser.pairs[params_open]
+    if params_close == std.u64.MAX || params_close >= limit { return .None }
+    let body_open = ast_find_body(parser, params_close + 1, limit)
+    if body_open is .None { return .None }
+    let body_at = body_open.unwrap_or(0)
+    let body_close = parser.pairs[body_at]
+    if body_close == std.u64.MAX || body_close >= limit { return .None }
+    let params = ast_parse_params(mut parser, params_open, params_close)
+    let body = ast_parse_block(mut parser, body_at, body_at + 1)
+    let children = attributes.clone()
+    for generic in generics { children.push(generic) }
+    for param in params { children.push(param) }
+    let return_arrow = ast_find_punct(parser, params_close + 1u64, body_at, "->")
+    if return_arrow is .Some(arrow_at) {
+        let type_start = arrow_at + 1u64
+        let type_end = body_at
+        let scan = type_start
+        while scan < body_at {
+            if ast_is_word(parser, scan, "needs") || ast_is_word(parser, scan, "fails") ||
+                ast_is_word(parser, scan, "ensures") || ast_is_word(parser, scan, "requires") ||
+                ast_is_word(parser, scan, "where")
+            {
+                type_end = scan
+                break
+            }
+            if ast_is_punct(parser, scan, "(") || ast_is_punct(parser, scan, "[") ||
+                ast_is_punct(parser, scan, "{")
+            { scan = ast_skip_group(parser, scan, body_at) }
+            else { scan += 1u64 }
+        }
+        if ast_add_type(mut parser, type_start, type_end) is .Some(return_type_id) {
+            children.push(return_type_id)
+        }
+    }
+    children.push(body)
+    let id = ast_add(
+        mut parser,
+        .Function,
+        ast_span(parser.tokens[keyword].lo, parser.tokens[body_close].hi),
+        name,
+        "",
+        move children,
+    )
+    parser.nodes[id].name_span = ast_span(parser.tokens[name_at].lo, parser.tokens[mut_end - 1].hi)
+    parser.nodes[id].visibility = visibility
+    .Some((id, body_close + 1))
+}
+
+priv fn ast_precedence(op: str) -> u64 {
+    if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" { 1 }
+    else if op == "??" { 2 }
+    else if op == "||" { 3 }
+    else if op == "&&" { 4 }
+    else if op == "==" || op == "!=" || op == "<" || op == ">" ||
+        op == "<=" || op == ">=" || op == "is"
+    { 5 }
+    else if op == ".." || op == "..=" { 6 }
+    else if op == "+" || op == "-" || op == "|" || op == "^" { 7 }
+    else if op == "*" || op == "/" || op == "%" || op == "&" || op == "<<" || op == ">>"
+    { 8 }
+    else { 0 }
+}
+
+priv fn ast_parse_closure(mut parser: AstParser, open: u64, close: u64) -> u64 {
+    let arrow = ast_find_punct(parser, open + 1, close, "=>")
+    if arrow is .None {
+        return ast_parse_block(mut parser, open, open + 1)
+    }
+    let arrow_at = arrow.unwrap_or(open + 1)
+    let children: Vec<u64> = []
+    let has_move = ast_is_word(parser, open + 1, "move")
+    let params_start = if has_move { open + 2 } else { open + 1 }
+    for (from, to) in ast_split_segments(parser, params_start, arrow_at, ",") {
+        if from >= to { continue }
+        let name_at = ast_name_at(parser, from, to)
+        if name_at is .None { continue }
+        let ni = name_at.unwrap_or(from)
+        let parameter = ast_child(
+            mut parser,
+            .Parameter,
+            ast_span(parser.tokens[from].lo, parser.tokens[to - 1].hi),
+            ast_text(parser, ni),
+        )
+        parser.nodes[parameter].name_span = ast_span(parser.tokens[ni].lo, parser.tokens[ni].hi)
+        children.push(parameter)
+    }
+    parser.pos = arrow_at + 1
+    if parser.pos < close {
+        children.push(ast_parse_expr(mut parser, 1, close))
+    }
+    parser.pos = close + 1
+    ast_add(
+        mut parser,
+        .Closure,
+        ast_span(parser.tokens[open].lo, parser.tokens[close].hi),
+        "",
+        if has_move { "move" } else { "" },
+        move children,
+    )
+}
+
+priv fn ast_parse_prefix(mut parser: AstParser, limit: u64) -> u64 {
+    if parser.pos >= limit { return ast_child(mut parser, .Opaque, ast_span(0, 0), "") }
+    let at = parser.pos
+    let token = parser.tokens[at]
+    let text = ast_text(parser, at)
+    if token.kind is .Number || token.kind is .String || token.kind is .Character {
+        parser.pos += 1
+        let kind = if token.kind is .Number { AstKind.Number }
+            else if token.kind is .String { AstKind.String }
+            else { AstKind.Character }
+        return ast_child(mut parser, kind, ast_span(token.lo, token.hi), text)
+    }
+    if token.kind is .Word {
+        if text == "true" || text == "false" {
+            parser.pos += 1
+            return ast_child(mut parser, .Boolean, ast_span(token.lo, token.hi), text)
+        }
+        if text == "if" { return ast_parse_if(mut parser, limit) }
+        if text == "match" { return ast_parse_match(mut parser, limit) }
+        if text == "for" { return ast_parse_for(mut parser, limit) }
+        if text == "while" { return ast_parse_while(mut parser, limit) }
+        if text == "loop" { return ast_parse_loop(mut parser, limit) }
+        if text == "return" || text == "break" || text == "continue" || text == "fail" || text == "recur" ||
+            text == "try" || text == "defer" || text == "errdefer" || text == "move" || text == "mut"
+        {
+            parser.pos += 1
+            let kind = if text == "return" { AstKind.Return }
+                else if text == "break" { AstKind.Break }
+                else if text == "continue" { AstKind.Continue }
+                else if text == "fail" { AstKind.Fail }
+                else if text == "defer" || text == "errdefer" { AstKind.Defer }
+                else { AstKind.Unary }
+            let children: Vec<u64> = []
+            if parser.pos < limit && !parser.tokens[parser.pos].newline_before &&
+                !ast_is_punct(parser, parser.pos, "}") && !ast_is_punct(parser, parser.pos, ";")
+            {
+                children.push(ast_parse_expr(mut parser, 1, limit))
+            }
+            let hi = if parser.pos > at + 1 { parser.tokens[parser.pos - 1].hi } else { token.hi }
+            return ast_add(mut parser, kind, ast_span(token.lo, hi), text, text, move children)
+        }
+        parser.pos += 1
+        return ast_child(mut parser, .Name, ast_span(token.lo, token.hi), text)
+    }
+    if ast_is_punct(parser, at, "(") {
+        let close = parser.pairs[at]
+        if close == std.u64.MAX || close >= limit {
+            parser.pos += 1
+            return ast_child(mut parser, .Opaque, ast_span(token.lo, token.hi), text)
+        }
+        parser.pos += 1
+        let children: Vec<u64> = []
+        while parser.pos < close {
+            let before = parser.pos
+            children.push(ast_parse_expr(mut parser, 1, close))
+            if ast_is_punct(parser, parser.pos, ",") { parser.pos += 1 }
+            else if parser.pos == before { parser.pos += 1 }
+            else if parser.pos < close { break }
+        }
+        parser.pos = close + 1
+        return ast_add(mut parser, if children.len() == 1 { AstKind.Tuple } else { AstKind.Tuple },
+            ast_span(token.lo, parser.tokens[close].hi), "", "", move children)
+    }
+    if ast_is_punct(parser, at, "[") {
+        let close = parser.pairs[at]
+        if close == std.u64.MAX || close >= limit {
+            parser.pos += 1
+            return ast_child(mut parser, .Opaque, ast_span(token.lo, token.hi), text)
+        }
+        parser.pos += 1
+        let children: Vec<u64> = []
+        while parser.pos < close {
+            let before = parser.pos
+            children.push(ast_parse_expr(mut parser, 1, close))
+            if ast_is_punct(parser, parser.pos, ",") { parser.pos += 1 }
+            else if parser.pos == before { parser.pos += 1 }
+            else if parser.pos < close { break }
+        }
+        parser.pos = close + 1
+        return ast_add(mut parser, .List, ast_span(token.lo, parser.tokens[close].hi), "", "", move children)
+    }
+    if ast_is_punct(parser, at, "{") {
+        let close = parser.pairs[at]
+        if close == std.u64.MAX || close >= limit {
+            parser.pos += 1
+            return ast_child(mut parser, .Opaque, ast_span(token.lo, token.hi), text)
+        }
+        if ast_find_punct(parser, at + 1, close, "=>") is .Some(_) {
+            return ast_parse_closure(mut parser, at, close)
+        }
+        return ast_parse_block(mut parser, at, at + 1)
+    }
+    if ast_is_punct(parser, at, "!" ) || ast_is_punct(parser, at, "~") ||
+        ast_is_punct(parser, at, "-") || ast_is_punct(parser, at, "+") ||
+        ast_is_punct(parser, at, "&") || ast_is_punct(parser, at, "*")
+    {
+        parser.pos += 1
+        let operand = ast_parse_expr(mut parser, 9, limit)
+        let child = parser.nodes[operand]
+        return ast_add(mut parser, .Unary, ast_span(token.lo, child.span.hi), "", text, [operand])
+    }
+    parser.pos += 1
+    ast_child(mut parser, .Opaque, ast_span(token.lo, token.hi), text)
+}
+
+priv fn ast_parse_expr(mut parser: AstParser, min_prec: u64, limit: u64) -> u64 {
+    let lhs = ast_parse_prefix(mut parser, limit)
+    let left = lhs
+    while parser.pos < limit {
+        let op_text = ast_text(parser, parser.pos)
+        if ast_is_punct(parser, parser.pos, "(") && !parser.tokens[parser.pos].newline_before {
+            let open = parser.pos
+            let close = parser.pairs[open]
+            if close == std.u64.MAX || close >= limit { break }
+            parser.pos += 1
+            let args: Vec<u64> = [left]
+            while parser.pos < close {
+                let before = parser.pos
+                args.push(ast_parse_expr(mut parser, 1, close))
+                if ast_is_punct(parser, parser.pos, ",") { parser.pos += 1 }
+                else if parser.pos == before { parser.pos += 1 }
+                else if parser.pos < close { break }
+            }
+            parser.pos = close + 1
+            left = ast_add(mut parser, .Call, ast_span(parser.nodes[left].span.lo, parser.tokens[close].hi), "", "", move args)
+            continue
+        }
+        if ast_is_punct(parser, parser.pos, "[") {
+            let open = parser.pos
+            let close = parser.pairs[open]
+            if close == std.u64.MAX || close >= limit { break }
+            parser.pos += 1
+            let index = ast_parse_expr(mut parser, 1, close)
+            parser.pos = close + 1
+            left = ast_add(mut parser, .Index, ast_span(parser.nodes[left].span.lo, parser.tokens[close].hi), "", "", [left, index])
+            continue
+        }
+        if ast_is_punct(parser, parser.pos, ".") && parser.pos + 1 < limit {
+            let member_token = parser.pos + 1
+            if parser.tokens[member_token].kind is .Word || parser.tokens[member_token].kind is .Number {
+                parser.pos += 2
+                let member = ast_add(mut parser, .Member, ast_span(parser.nodes[left].span.lo, parser.tokens[member_token].hi), ast_text(parser, member_token), ".", [left])
+                parser.nodes[member].name_span = ast_span(
+                    parser.tokens[member_token].lo, parser.tokens[member_token].hi,
+                )
+                left = member
+                continue
+            }
+        }
+        if ast_is_punct(parser, parser.pos, "?") {
+            let q = parser.tokens[parser.pos]
+            parser.pos += 1
+            left = ast_add(mut parser, .Unary, ast_span(parser.nodes[left].span.lo, q.hi), "", "?", [left])
+            continue
+        }
+        if ast_is_punct(parser, parser.pos, "{") && !parser.tokens[parser.pos].newline_before {
+            let open = parser.pos
+            let close = parser.pairs[open]
+            if close == std.u64.MAX || close >= limit { break }
+            if ast_find_punct(parser, open + 1, close, "=>") is .Some(_) {
+                let closure = ast_parse_closure(mut parser, open, close)
+                left = ast_add(
+                    mut parser,
+                    .Call,
+                    ast_span(parser.nodes[left].span.lo, parser.nodes[closure].span.hi),
+                    "",
+                    "",
+                    [left, closure],
+                )
+                continue
+            }
+            let fields: Vec<u64> = [left]
+            parser.pos = close + 1
+            let tail = ast_child(mut parser, .Opaque, ast_span(parser.tokens[open].lo, parser.tokens[close].hi), "constructor fields")
+            fields.push(tail)
+            left = ast_add(mut parser, .Construct, ast_span(parser.nodes[left].span.lo, parser.tokens[close].hi), "", "", move fields)
+            continue
+        }
+        let precedence = ast_precedence(op_text)
+        if precedence == 0 || precedence < min_prec { break }
+        parser.pos += 1
+        let rhs = ast_parse_expr(mut parser, precedence + 1, limit)
+        left = ast_add(
+            mut parser,
+            .Binary,
+            ast_span(parser.nodes[left].span.lo, parser.nodes[rhs].span.hi),
+            "",
+            op_text,
+            [left, rhs],
+        )
+    }
+    left
+}
+
+priv fn ast_parse_block(mut parser: AstParser, open: u64, after_open: u64) -> u64 {
+    let close = parser.pairs[open]
+    let children: Vec<u64> = []
+    parser.pos = after_open
+    while parser.pos < close {
+        let before = parser.pos
+        if ast_is_punct(parser, parser.pos, ";") || ast_is_punct(parser, parser.pos, ",") {
+            parser.pos += 1
+            continue
+        }
+        if ast_is_word(parser, parser.pos, "let") {
+            let let_at = parser.pos
+            parser.pos += 1
+            let name_at = parser.pos
+            let binding_op: str = ""
+            if ast_is_word(parser, parser.pos, "mut") {
+                parser.pos += 1
+                name_at = parser.pos
+                binding_op = "mut"
+            }
+            let destructured: bool = false
+            if parser.pos < close && parser.tokens[parser.pos].kind is .Word {
+                parser.pos += 1
+                if ast_is_punct(parser, parser.pos, "{") {
+                    let pattern_close = parser.pairs[parser.pos]
+                    if pattern_close != std.u64.MAX && pattern_close < close {
+                        parser.pos = pattern_close + 1u64
+                        destructured = true
+                        binding_op = "destructure"
+                    }
+                }
+            } else if ast_is_punct(parser, parser.pos, "(") {
+                let pattern_close = parser.pairs[parser.pos]
+                if pattern_close != std.u64.MAX && pattern_close < close {
+                    parser.pos = pattern_close + 1u64
+                    destructured = true
+                    binding_op = "destructure"
+                }
+            }
+            let pattern_end = parser.pos
+            let declaration_end = parser.pos
+            while parser.pos < close && !ast_is_punct(parser, parser.pos, "=") &&
+                !ast_is_punct(parser, parser.pos, ";")
+            {
+                if parser.tokens[parser.pos].newline_before { break }
+                if ast_is_punct(parser, parser.pos, "(") || ast_is_punct(parser, parser.pos, "[") ||
+                    ast_is_punct(parser, parser.pos, "{")
+                { parser.pos = ast_skip_group(parser, parser.pos, close) }
+                else { parser.pos += 1 }
+            }
+            declaration_end = parser.pos
+            let init: Vec<u64> = []
+            let type_start = std.u64.MAX
+            let i = name_at + 1
+            while i < declaration_end {
+                if ast_is_punct(parser, i, ":") {
+                    type_start = i + 1
+                    break
+                }
+                if ast_is_punct(parser, i, "(") || ast_is_punct(parser, i, "[") ||
+                    ast_is_punct(parser, i, "{")
+                { i = ast_skip_group(parser, i, declaration_end) }
+                else { i += 1 }
+            }
+            let type_end = if ast_is_punct(parser, declaration_end, "=") {
+                declaration_end
+            } else { declaration_end }
+            if ast_is_punct(parser, parser.pos, "=") {
+                parser.pos += 1
+                init.push(ast_parse_expr(mut parser, 1, close))
+            }
+            let hi = if parser.pos > let_at + 1 { parser.tokens[parser.pos - 1].hi } else { parser.tokens[let_at].hi }
+            let name = if !destructured && name_at < close { ast_text(parser, name_at) } else { "" }
+            if type_start != std.u64.MAX && type_start < type_end {
+                if ast_add_type(mut parser, type_start, type_end) is .Some(ty_id) { init.push(ty_id) }
+            }
+            let let_id = ast_add(mut parser, .Let, ast_span(parser.tokens[let_at].lo, hi), name, binding_op, move init)
+            if name_at < pattern_end {
+                parser.nodes[let_id].name_span = ast_span(
+                    parser.tokens[name_at].lo,
+                    parser.tokens[pattern_end - 1u64].hi,
+                )
+            }
+            children.push(let_id)
+        } else {
+            children.push(ast_parse_expr(mut parser, 1, close))
+        }
+        let consumed_semicolon: bool = ast_is_punct(parser, parser.pos, ";")
+        if consumed_semicolon { parser.pos += 1 }
+        if parser.pos == before { parser.pos += 1 }
+        else if consumed_semicolon { () }
+        else if parser.pos < close && parser.tokens[parser.pos].newline_before { () }
+        else if parser.pos < close && !ast_is_punct(parser, parser.pos, "}") {
+            parser.pos += 1
+        }
+    }
+    parser.pos = close + 1
+    ast_add(mut parser, .Block, ast_span(parser.tokens[open].lo, parser.tokens[close].hi), "", "", move children)
+}
+
+priv fn ast_parse_if(mut parser: AstParser, limit: u64) -> u64 {
+    let start = parser.pos
+    let body = ast_find_body(parser, start + 1, limit)
+    if body is .None { parser.pos += 1; return ast_child(mut parser, .Opaque, ast_span(parser.tokens[start].lo, parser.tokens[start].hi), "if") }
+    let open = body.unwrap_or(0)
+    parser.pos = start + 1
+    let condition = ast_parse_expr(mut parser, 1, open)
+    let then_branch = ast_parse_block(mut parser, open, open + 1)
+    let children: Vec<u64> = [condition, then_branch]
+    let end = parser.pos
+    if ast_is_word(parser, parser.pos, "else") {
+        parser.pos += 1
+        let else_branch = if ast_is_word(parser, parser.pos, "if") {
+            ast_parse_if(mut parser, limit)
+        } else if ast_is_punct(parser, parser.pos, "{") {
+            let else_open = parser.pos
+            ast_parse_block(mut parser, else_open, else_open + 1u64)
+        } else {
+            ast_parse_expr(mut parser, 1, limit)
+        }
+        children.push(else_branch)
+    }
+    let hi = if parser.pos > end { parser.nodes[children[children.len() - 1]].span.hi } else { parser.nodes[then_branch].span.hi }
+    ast_add(mut parser, .If, ast_span(parser.tokens[start].lo, hi), "", "", move children)
+}
+
+priv fn ast_parse_match(mut parser: AstParser, limit: u64) -> u64 {
+    let start = parser.pos
+    let body = ast_find_body(parser, start + 1, limit)
+    if body is .None {
+        parser.pos += 1
+        return ast_child(mut parser, .Opaque, ast_span(parser.tokens[start].lo, parser.tokens[start].hi), "match")
+    }
+    let open = body.unwrap_or(0)
+    parser.pos = start + 1
+    let scrutinee = ast_parse_expr(mut parser, 1, open)
+    let close = parser.pairs[open]
+    let children: Vec<u64> = [scrutinee]
+    parser.pos = open + 1
+    while parser.pos < close {
+        let arm_start = parser.pos
+        let arrow = ast_find_punct(parser, parser.pos, close, "=>")
+        if arrow is .None { parser.pos = close; break }
+        let arrow_at = arrow.unwrap_or(parser.pos)
+        let pattern_name = if arm_start < arrow_at { ast_text(parser, arm_start) } else { "_" }
+        let pattern_span = if arm_start < arrow_at {
+            ast_span(parser.tokens[arm_start].lo, parser.tokens[arrow_at - 1].hi)
+        } else { ast_span(parser.tokens[arrow_at].lo, parser.tokens[arrow_at].lo) }
+        let pattern = ast_child(mut parser, .Pattern, pattern_span, pattern_name)
+        parser.pos = arrow_at + 1
+        let body_expr = ast_parse_expr(mut parser, 1, close)
+        let arm = ast_add(mut parser, .MatchArm, ast_span(pattern_span.lo, parser.nodes[body_expr].span.hi), "", "", [pattern, body_expr])
+        children.push(arm)
+        if ast_is_punct(parser, parser.pos, ",") { parser.pos += 1 }
+        else if parser.pos < close && parser.tokens[parser.pos].newline_before { () }
+        else if parser.pos < close { parser.pos += 1 }
+    }
+    parser.pos = close + 1
+    ast_add(mut parser, .Match, ast_span(parser.tokens[start].lo, parser.tokens[close].hi), "", "", move children)
+}
+
+priv fn ast_parse_for(mut parser: AstParser, limit: u64) -> u64 {
+    let start = parser.pos
+    let in_at = ast_find_word(parser, start + 1, limit, "in")
+    if in_at is .None { parser.pos += 1; return ast_child(mut parser, .Opaque, ast_span(parser.tokens[start].lo, parser.tokens[start].hi), "for") }
+    let in_index = in_at.unwrap_or(start)
+    let body = ast_find_body(parser, in_index + 1, limit)
+    if body is .None { parser.pos += 1; return ast_child(mut parser, .Opaque, ast_span(parser.tokens[start].lo, parser.tokens[start].hi), "for") }
+    let open = body.unwrap_or(0)
+    let pattern = ast_child(
+        mut parser,
+        .Pattern,
+        ast_span(parser.tokens[start + 1].lo, parser.tokens[in_index - 1].hi),
+        ast_text(parser, start + 1),
+    )
+    parser.pos = in_index + 1
+    let source_expr = ast_parse_expr(mut parser, 1, open)
+    let body_expr = ast_parse_block(mut parser, open, open + 1)
+    ast_add(mut parser, .For, ast_span(parser.tokens[start].lo, parser.nodes[body_expr].span.hi), "", "", [pattern, source_expr, body_expr])
+}
+
+priv fn ast_parse_while(mut parser: AstParser, limit: u64) -> u64 {
+    let start = parser.pos
+    let body = ast_find_body(parser, start + 1, limit)
+    if body is .None { parser.pos += 1; return ast_child(mut parser, .Opaque, ast_span(parser.tokens[start].lo, parser.tokens[start].hi), "while") }
+    let open = body.unwrap_or(0)
+    parser.pos = start + 1
+    let condition = ast_parse_expr(mut parser, 1, open)
+    let body_expr = ast_parse_block(mut parser, open, open + 1)
+    ast_add(mut parser, .While, ast_span(parser.tokens[start].lo, parser.nodes[body_expr].span.hi), "", "", [condition, body_expr])
+}
+
+priv fn ast_parse_loop(mut parser: AstParser, limit: u64) -> u64 {
+    let start = parser.pos
+    let body = ast_find_body(parser, start + 1, limit)
+    if body is .None { parser.pos += 1; return ast_child(mut parser, .Opaque, ast_span(parser.tokens[start].lo, parser.tokens[start].hi), "loop") }
+    let open = body.unwrap_or(0)
+    let children: Vec<u64> = []
+    if ast_is_punct(parser, start + 1u64, "(") {
+        let header_open = start + 1u64
+        let header_close = parser.pairs[header_open]
+        if header_close == std.u64.MAX || header_close >= open {
+            parser.pos = open
+            let body_expr = ast_parse_block(mut parser, open, open + 1u64)
+            return ast_add(mut parser, .Loop, ast_span(parser.tokens[start].lo, parser.nodes[body_expr].span.hi), "", "", [body_expr])
+        }
+        for (from, to) in ast_split_segments(parser, header_open + 1u64, header_close, ",") {
+            if from >= to { continue }
+            let colon_at = ast_find_punct(parser, from, to, ":")
+            let equals_at = ast_find_punct(parser, from, to, "=")
+            if colon_at is .None || equals_at is .None {
+                parser.pos = open
+                let body_expr = ast_parse_block(mut parser, open, open + 1u64)
+                return ast_add(mut parser, .Loop, ast_span(parser.tokens[start].lo, parser.nodes[body_expr].span.hi), "", "", [body_expr])
+            }
+            let colon = colon_at.unwrap_or(from)
+            let equals = equals_at.unwrap_or(to)
+            let name_at = ast_name_at(parser, from, colon)
+            if name_at is .None || colon + 1u64 >= equals || equals + 1u64 >= to {
+                parser.pos = open
+                let body_expr = ast_parse_block(mut parser, open, open + 1u64)
+                return ast_add(mut parser, .Loop, ast_span(parser.tokens[start].lo, parser.nodes[body_expr].span.hi), "", "", [body_expr])
+            }
+            let name_index = name_at.unwrap_or(from)
+            let state_children: Vec<u64> = []
+            parser.pos = equals + 1u64
+            state_children.push(ast_parse_expr(mut parser, 1u64, to))
+            if ast_add_type(mut parser, colon + 1u64, equals) is .Some(type_id) {
+                state_children.push(type_id)
+            }
+            let declaration = ast_add(
+                mut parser,
+                .Let,
+                ast_span(parser.tokens[from].lo, parser.tokens[to - 1u64].hi),
+                ast_text(parser, name_index),
+                "loop-state",
+                move state_children,
+            )
+            parser.nodes[declaration].name_span = ast_span(
+                parser.tokens[name_index].lo,
+                parser.tokens[name_index].hi,
+            )
+            children.push(declaration)
+        }
+    }
+    parser.pos = open
+    let body_expr = ast_parse_block(mut parser, open, open + 1u64)
+    children.push(body_expr)
+    ast_add(mut parser, .Loop, ast_span(parser.tokens[start].lo, parser.nodes[body_expr].span.hi), "", "", move children)
+}
+
+priv fn ast_add_opaque_decl(mut parser: AstParser, start: u64, end: u64, kind: AstKind, name: str, move children: Vec<u64>) -> u64 {
+    ast_add(mut parser, kind, ast_span(parser.tokens[start].lo, parser.tokens[end - 1].hi), name, "", move children)
+}
+
+priv fn ast_parse_item(mut parser: AstParser, limit: u64, mut parent_children: Vec<u64>) -> Option<(u64, u64)> {
+    let start = parser.pos
+    if ast_is_word(parser, start, "namespace") {
+        parser.pos += 1
+        let end = parser.pos
+        while parser.pos < limit && !parser.tokens[parser.pos].newline_before &&
+            !ast_is_punct(parser, parser.pos, ";")
+        { parser.pos += 1 }
+        let hi = if end < parser.pos { parser.tokens[parser.pos - 1].hi } else { parser.tokens[start].hi }
+        if ast_is_punct(parser, parser.pos, ";") { parser.pos += 1 }
+        let namespace_name = parser.source[parser.tokens[start].hi..hi].trim()
+        let id = ast_child(mut parser, .Namespace, ast_span(parser.tokens[start].lo, hi), namespace_name)
+        parent_children.push(id)
+        return .Some((id, parser.pos))
+    }
+    let attrs: Vec<u64> = []
+    while ast_is_punct(parser, parser.pos, "@") {
+        let attr_start = parser.pos
+        parser.pos += 1
+        while parser.pos < limit && (parser.tokens[parser.pos].kind is .Word || ast_is_punct(parser, parser.pos, ".")) { parser.pos += 1 }
+        if ast_is_punct(parser, parser.pos, "(") { parser.pos = ast_skip_group(parser, parser.pos, limit) }
+        let hi = parser.tokens[parser.pos - 1].hi
+        let attr_name = parser.source[parser.tokens[attr_start].lo..hi].clone()
+        attrs.push(ast_child(mut parser, .Attribute, ast_span(parser.tokens[attr_start].lo, hi), attr_name))
+    }
+    let visibility = AstVisibility.Default
+    while ast_is_word(parser, parser.pos, "pub") || ast_is_word(parser, parser.pos, "priv") ||
+        ast_is_word(parser, parser.pos, "linear") || ast_is_word(parser, parser.pos, "extern")
+    {
+        if ast_is_word(parser, parser.pos, "pub") { visibility = .Public }
+        else if ast_is_word(parser, parser.pos, "priv") { visibility = .Private }
+        parser.pos += 1
+    }
+    if parser.pos >= limit { return .None }
+    let item_keyword = parser.pos
+    if ast_is_word(parser, item_keyword, "fn") {
+        let parsed = ast_parse_function(mut parser, item_keyword, limit, attrs, visibility)
+        if parsed is .None { return .None }
+        let (id, end) = parsed.unwrap_or((0, start))
+        parent_children.push(id)
+        parser.pos = end
+        return .Some((id, end))
+    }
+    let kind = if ast_is_word(parser, item_keyword, "struct") { AstKind.Struct }
+        else if ast_is_word(parser, item_keyword, "enum") { AstKind.Enum }
+        else if ast_is_word(parser, item_keyword, "trait") { AstKind.Trait }
+        else if ast_is_word(parser, item_keyword, "impl") { AstKind.Impl }
+        else if ast_is_word(parser, item_keyword, "type") { AstKind.TypeAlias }
+        else if ast_is_word(parser, item_keyword, "const") { AstKind.Constant }
+        else if ast_is_word(parser, item_keyword, "service") { AstKind.Service }
+        else if ast_is_word(parser, item_keyword, "layer") { AstKind.Layer }
+        else { AstKind.Opaque }
+    let name_at = ast_name_at(parser, item_keyword + 1, limit)
+    let name = if name_at is .Some(index) { ast_text(parser, index) } else { "" }
+    let body: Option<u64> = if kind is .Constant || kind is .TypeAlias { .None } else {
+        ast_find_body(parser, item_keyword + 1, limit)
+    }
+    let id: u64 = 0
+    let end: u64 = 0
+    if body is .Some(open) {
+        let close = parser.pairs[open]
+        if close == std.u64.MAX || close >= limit { return .None }
+        let children = attrs.clone()
+        if kind is .Struct || kind is .Enum {
+            let field_kind = if kind is .Struct { AstKind.Field } else { AstKind.Variant }
+            for (from, to) in ast_split_segments(parser, open + 1, close, ",") {
+                if from >= to || !(parser.tokens[from].kind is .Word) { continue }
+                let member_name = ast_text(parser, from)
+                let member_children: Vec<u64> = []
+                if kind is .Struct {
+                    let colon = ast_find_punct(parser, from + 1, to, ":")
+                    if colon is .Some(colon_at) {
+                        if ast_add_type(mut parser, colon_at + 1, to) is .Some(type_id) {
+                            member_children.push(type_id)
+                        }
+                    }
+                }
+                let member = ast_add(
+                    mut parser,
+                    field_kind,
+                    ast_span(parser.tokens[from].lo, parser.tokens[to - 1].hi),
+                    member_name,
+                    "",
+                    move member_children,
+                )
+                parser.nodes[member].name_span = ast_span(parser.tokens[from].lo, parser.tokens[from].hi)
+                children.push(member)
+            }
+        } else if kind is .Trait || kind is .Impl || kind is .Service || kind is .Layer {
+            parser.pos = open + 1
+            while parser.pos < close {
+                let before = parser.pos
+                let nested = ast_parse_item(mut parser, close, mut children)
+                if nested is .Some((_, next)) { parser.pos = next }
+                else { parser.pos = ast_skip_group(parser, parser.pos, close) }
+                if parser.pos <= before { parser.pos = before + 1 }
+            }
+        } else {
+            children.push(ast_child(mut parser, .Opaque, ast_span(parser.tokens[open].lo, parser.tokens[close].hi), "declaration body"))
+        }
+        id = ast_add_opaque_decl(mut parser, start, close + 1, kind, name, move children)
+        end = close + 1
+    } else {
+        let i = item_keyword + 1
+        while i < limit && !parser.tokens[i].newline_before && !ast_is_punct(parser, i, ";") {
+            if ast_is_punct(parser, i, "(") || ast_is_punct(parser, i, "[") || ast_is_punct(parser, i, "{") {
+                i = ast_skip_group(parser, i, limit)
+            } else { i += 1 }
+        }
+        end = if ast_is_punct(parser, i, ";") { i + 1 } else { i }
+        if end <= start { return .None }
+        if kind is .Constant {
+            let constant_children = attrs.clone()
+            let colon_at = ast_find_punct(parser, item_keyword + 1u64, end, ":")
+            let equals_at = ast_find_punct(parser, item_keyword + 1u64, end, "=")
+            let equals = if equals_at is .Some(at) { at } else { end }
+            if colon_at is .Some(colon) && colon < equals {
+                if ast_add_type(mut parser, colon + 1u64, equals) is .Some(type_id) {
+                    constant_children.push(type_id)
+                }
+            }
+            if equals_at is .Some(equals_index) && equals_index + 1u64 < end {
+                parser.pos = equals_index + 1u64
+                let initializer = ast_parse_expr(mut parser, 1u64, end)
+                constant_children.push(initializer)
+            }
+            id = ast_add_opaque_decl(
+                mut parser, start, end, kind, name, move constant_children,
+            )
+        } else if kind is .TypeAlias {
+            let alias_children = attrs.clone()
+            let equals_at = ast_find_punct(parser, item_keyword + 1u64, end, "=")
+            if equals_at is .Some(equals_index) && equals_index + 1u64 < end {
+                if ast_add_type(mut parser, equals_index + 1u64, end) is .Some(type_id) {
+                    alias_children.push(type_id)
+                }
+            }
+            id = ast_add_opaque_decl(
+                mut parser, start, end, kind, name, move alias_children,
+            )
+        } else {
+            id = ast_add_opaque_decl(mut parser, start, end, kind, name, attrs)
+        }
+    }
+    if name_at is .Some(name_index) {
+        parser.nodes[id].name_span = ast_span(parser.tokens[name_index].lo, parser.tokens[name_index].hi)
+    }
+    parser.nodes[id].visibility = visibility
+    parent_children.push(id)
+    parser.pos = end
+    .Some((id, end))
+}
+
+priv fn ast_skip_interpolation_quote(source: str, start: u64, limit: u64) -> u64 {
+    let quote = source.byte(start)
+    let triple = quote == '"' && start + 2 < limit &&
+        source.byte(start + 1) == quote && source.byte(start + 2) == quote
+    let width = if triple { 3u64 } else { 1u64 }
+    let at = start + width
+    while at < limit {
+        if source.byte(at) == '\\' {
+            at += 2
+            continue
+        }
+        if triple {
+            if at + 2 < limit && source.byte(at) == quote &&
+                source.byte(at + 1) == quote && source.byte(at + 2) == quote
+            { return at + 3 }
+        } else if source.byte(at) == quote {
+            return at + 1
+        }
+        at += 1
+    }
+    limit
+}
+
+priv fn ast_interpolation_end(source: str, start: u64, limit: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let at = start
+    while at < limit {
+        if source.byte(at) == 'r' {
+            let raw_end = lex_raw_string(source, at)
+            if raw_end is .Some(end) && end <= limit {
+                at = end
+                continue
+            }
+        }
+        let byte = source.byte(at)
+        if byte == '"' || byte == '\'' {
+            at = ast_skip_interpolation_quote(source, at, limit)
+            continue
+        }
+        if byte == '{' { depth += 1 }
+        else if byte == '}' {
+            if depth == 0 { return .Some(at) }
+            depth -= 1
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn ast_append_interpolation_node(
+    mut ast: Ast,
+    string_id: u64,
+    kind: AstKind,
+    lo: u64,
+    hi: u64,
+    name: str,
+) -> u64 {
+    let id = ast.nodes.len()
+    ast.nodes.push(AstNode {
+        kind,
+        span: ast_span(lo, hi),
+        name_span: ast_span(lo, hi),
+        parent: string_id,
+        children: [],
+        name: name.clone(),
+        op: "",
+        symbol: std.u64.MAX,
+        visibility: .Default,
+        generated: false,
+    })
+    ast.nodes[string_id].children.push(id)
+    id
+}
+
+priv fn ast_append_interpolation_expression(
+    mut ast: Ast,
+    string_id: u64,
+    lo: u64,
+    hi: u64,
+) fails { FrontendError } {
+    let fragment = ast.source[lo..hi].clone()
+    let lexed = try { lex(fragment)? } catch {
+        FrontendError { .. } => {
+            let _ = ast_append_interpolation_node(
+                mut ast, string_id, .Opaque, lo, hi, fragment,
+            )
+            return
+        }
+    }
+    if lexed.tokens.len() == 0 {
+        let _ = ast_append_interpolation_node(mut ast, string_id, .Opaque, lo, hi, fragment)
+        return
+    }
+    let parser = AstParser {
+        source: fragment.clone(),
+        tokens: lexed.tokens,
+        pairs: lexed.pairs,
+        nodes: [],
+        pos: 0,
+    }
+    let root = ast_parse_expr(mut parser, 1, parser.tokens.len())
+    if parser.pos != parser.tokens.len() {
+        let _ = ast_append_interpolation_node(mut ast, string_id, .Opaque, lo, hi, fragment)
+        return
+    }
+    let expression_ast = Ast {
+        source: fragment,
+        tokens: move parser.tokens,
+        pairs: move parser.pairs,
+        nodes: move parser.nodes,
+        root,
+    }
+    ast_expand_interpolations(mut expression_ast)?
+    let base = ast.nodes.len()
+    for i in 0..expression_ast.nodes.len() {
+        let copied = expression_ast.nodes[i].clone()
+        copied.span.lo += lo
+        copied.span.hi += lo
+        copied.name_span.lo += lo
+        copied.name_span.hi += lo
+        if copied.parent == std.u64.MAX { copied.parent = string_id }
+        else { copied.parent += base }
+        for child in mut copied.children { child += base }
+        ast.nodes.push(copied)
+    }
+    ast.nodes[string_id].children.push(base + root)
+}
+
+priv fn ast_expand_interpolations(mut ast: Ast) fails { FrontendError } {
+    let token_count = ast.tokens.len()
+    for token_index in 0..token_count {
+        let token = ast.tokens[token_index]
+        if !(token.kind is .String) || !token.interpolated { continue }
+        let string_id: u64 = std.u64.MAX
+        for node_id in 0..ast.nodes.len() {
+            let node = ast.nodes[node_id]
+            if node.kind is .String && node.span.lo == token.lo && node.span.hi == token.hi {
+                string_id = node_id
+                break
+            }
+        }
+        if string_id == std.u64.MAX { continue }
+        let quote_width = if token.lo + 2 < token.hi &&
+            ast.source.byte(token.lo) == '"' &&
+            ast.source.byte(token.lo + 1) == '"' &&
+            ast.source.byte(token.lo + 2) == '"'
+        { 3u64 } else { 1u64 }
+        if token.hi < token.lo + quote_width * 2 { continue }
+        let content_lo = token.lo + quote_width
+        let content_hi = token.hi - quote_width
+        let at = content_lo
+        while at < content_hi {
+            if ast.source.byte(at) == '\\' {
+                at += 2
+                continue
+            }
+            if ast.source.byte(at) != '$' || at + 1 >= content_hi {
+                at += 1
+                continue
+            }
+            if ast.source.byte(at + 1) == '$' {
+                at += 2
+                continue
+            }
+            if ast.source.byte(at + 1) == '{' {
+                let expression_lo = at + 2
+                let close = ast_interpolation_end(ast.source, expression_lo, content_hi)
+                if close is .Some(expression_hi) {
+                    ast_append_interpolation_expression(
+                        mut ast, string_id, expression_lo, expression_hi,
+                    )?
+                    at = expression_hi + 1
+                    continue
+                }
+                at += 1
+                continue
+            }
+            if alpha(ast.source.byte(at + 1)) {
+                let name_lo = at + 1
+                let name_hi = name_lo
+                while name_hi < content_hi && word_tail(ast.source.byte(name_hi)) {
+                    name_hi += 1
+                }
+                let name = ast.source[name_lo..name_hi].clone()
+                let _ = ast_append_interpolation_node(
+                    mut ast, string_id, .Name, name_lo, name_hi, name,
+                )
+                at = name_hi
+                continue
+            }
+            at += 1
+        }
+    }
+}
+
+pub fn parse_ast(source: str) -> Ast fails { FrontendError } {
+    let lexed = lex(source)?
+    let parser = AstParser {
+        source: source.clone(),
+        tokens: lexed.tokens,
+        pairs: lexed.pairs,
+        nodes: [],
+        pos: 0,
+    }
+    let root_children: Vec<u64> = []
+    let root = ast_add(
+        mut parser,
+        .Module,
+        ast_span(0, source.len()),
+        "",
+        "",
+        [],
+    )
+    while parser.pos < parser.tokens.len() {
+        let before = parser.pos
+        let _item = ast_parse_item(mut parser, parser.tokens.len(), mut root_children)
+        if parser.pos <= before { parser.pos = before + 1 }
+    }
+    parser.nodes[root].children = move root_children
+    for child in parser.nodes[root].children { parser.nodes[child].parent = root }
+    let ast = Ast {
+        source: source.clone(),
+        tokens: move parser.tokens,
+        pairs: move parser.pairs,
+        nodes: move parser.nodes,
+        root,
+    }
+    ast_expand_interpolations(mut ast)?
+    ast
+}
+

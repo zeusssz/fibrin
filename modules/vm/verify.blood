@@ -1,0 +1,188 @@
+namespace fibrin
+
+priv fn vm_instruction_reads_register(opcode: u64, operand: u64) -> bool {
+    if opcode == fibrin.modules.vm.vm_opcode_load_param() || opcode == fibrin.modules.vm.vm_opcode_load_const() ||
+        opcode == fibrin.modules.vm.vm_opcode_jump()
+    {
+        return false
+    }
+    if opcode == fibrin.modules.vm.vm_opcode_return() || opcode == fibrin.modules.vm.vm_opcode_jump_false() {
+        return operand == 0u64
+    }
+    if opcode == fibrin.modules.vm.vm_opcode_check_width() { return operand == 0u64 }
+    if opcode == fibrin.modules.vm.vm_opcode_not() || opcode == fibrin.modules.vm.vm_opcode_signed_neg() { return operand == 1u64 }
+    if opcode == fibrin.modules.vm.vm_opcode_load_local() || opcode == fibrin.modules.vm.vm_opcode_store_local() {
+        return operand == 1u64
+    }
+    if opcode >= fibrin.modules.vm.vm_opcode_update_add() && opcode <= fibrin.modules.vm.vm_opcode_update_signed_rem() {
+        return operand < 2u64
+    }
+    (opcode >= fibrin.modules.vm.vm_opcode_add() && opcode <= fibrin.modules.vm.vm_opcode_or() ||
+        opcode == fibrin.modules.vm.vm_opcode_div() || opcode == fibrin.modules.vm.vm_opcode_rem() ||
+        (opcode >= fibrin.modules.vm.vm_opcode_bit_xor() && opcode <= fibrin.modules.vm.vm_opcode_shift_right()) ||
+        (opcode >= fibrin.modules.vm.vm_opcode_signed_add() && opcode <= fibrin.modules.vm.vm_opcode_signed_ge()) ||
+        opcode == fibrin.modules.vm.vm_opcode_signed_shift_right() || opcode == fibrin.modules.vm.vm_opcode_signed_shift_left()) &&
+        (operand == 1u64 || operand == 2u64)
+}
+
+priv fn vm_instruction_defines_register(instruction: VmInstruction, register: u64) -> bool {
+    instruction.opcode != fibrin.modules.vm.vm_opcode_jump() &&
+        instruction.opcode != fibrin.modules.vm.vm_opcode_jump_false() &&
+        instruction.opcode != fibrin.modules.vm.vm_opcode_return() &&
+        instruction.opcode != fibrin.modules.vm.vm_opcode_check_width() &&
+        instruction.a == register
+}
+
+priv fn vm_verify_program(program: VmProgram, parameter_count: u64) -> str {
+    let instruction_count = program.instructions.len()
+    if instruction_count == 0u64 { return "bytecode is empty" }
+    if instruction_count > 1000000u64 {
+        return "instruction count exceeds the verifier limit"
+    }
+    if program.register_count == 0u64 { return "bytecode has no register storage" }
+    if program.register_count > 65536u64 {
+        return "register count exceeds the runtime limit"
+    }
+    if program.register_count > 4000000u64 / instruction_count {
+        return "definite-initialization state exceeds the verifier memory budget"
+    }
+    for index in 0..instruction_count {
+        let instruction = program.instructions[index]
+        if instruction.opcode >= fibrin.modules.vm.vm_opcode_count() {
+            return "instruction ${index} has an unknown opcode"
+        }
+        for operand in 0..3u64 {
+            if vm_register_operand(instruction.opcode, operand) {
+                let value = if operand == 0u64 { instruction.a }
+                    else if operand == 1u64 { instruction.b }
+                    else { instruction.c }
+                if value >= program.register_count {
+                    return "instruction ${index} references register ${value} outside the register file"
+                }
+            }
+        }
+        if instruction.opcode == fibrin.modules.vm.vm_opcode_check_width() &&
+            (instruction.b != 8u64 && instruction.b != 16u64 && instruction.b != 32u64 ||
+                instruction.c > 1u64)
+        {
+            return "instruction ${index} has an invalid integer-width guard"
+        }
+        if instruction.opcode == fibrin.modules.vm.vm_opcode_load_param() && instruction.b >= parameter_count {
+            return "instruction ${index} references a missing parameter"
+        }
+        if instruction.opcode == fibrin.modules.vm.vm_opcode_jump() && instruction.a >= instruction_count {
+            return "instruction ${index} has an invalid jump destination"
+        }
+        if instruction.opcode == fibrin.modules.vm.vm_opcode_jump_false() && instruction.b >= instruction_count {
+            return "instruction ${index} has an invalid conditional jump destination"
+        }
+    }
+    let reachable = Vec.filled<bool>(instruction_count, false)
+    let pending: Vec<u64> = [0u64]
+    let saw_return: bool = false
+    while pending.len() > 0u64 {
+        let current = try { pending.pop()? } catch {
+            std.NotFound { .. } => 0u64
+        }
+        if current >= instruction_count { return "control flow falls outside bytecode" }
+        if reachable[current] { continue }
+        reachable[current] = true
+        let instruction = program.instructions[current]
+        if instruction.opcode == fibrin.modules.vm.vm_opcode_return() {
+            saw_return = true
+        } else if instruction.opcode == fibrin.modules.vm.vm_opcode_jump() {
+            pending.push(instruction.a)
+        } else if instruction.opcode == fibrin.modules.vm.vm_opcode_jump_false() {
+            pending.push(instruction.b)
+            if current + 1u64 >= instruction_count {
+                return "conditional fallthrough exits bytecode without RETURN"
+            }
+            pending.push(current + 1u64)
+        } else {
+            if current + 1u64 >= instruction_count {
+                return "execution falls off bytecode without RETURN"
+            }
+            pending.push(current + 1u64)
+        }
+    }
+    if !saw_return { return "no reachable RETURN instruction" }
+
+    let state_size = instruction_count * program.register_count
+    let definitely_in = Vec.filled<bool>(state_size, true)
+    let definitely_out = Vec.filled<bool>(state_size, true)
+    for register in 0..program.register_count {
+        definitely_in[register] = false
+    }
+    let init_pending: Vec<u64> = []
+    let queued = Vec.filled<bool>(instruction_count, false)
+    for index in 0..instruction_count {
+        if reachable[index] {
+            init_pending.push(index)
+            queued[index] = true
+        }
+    }
+    while init_pending.len() > 0u64 {
+        let current = try { init_pending.pop()? } catch {
+            std.NotFound { .. } => 0u64
+        }
+        queued[current] = false
+        let instruction = program.instructions[current]
+        for register in 0..program.register_count {
+            let state_index = current * program.register_count + register
+            let outgoing = definitely_in[state_index] ||
+                vm_instruction_defines_register(instruction, register)
+            definitely_out[state_index] = outgoing
+        }
+        let successor_a = if instruction.opcode == fibrin.modules.vm.vm_opcode_jump() {
+            instruction.a
+        } else if instruction.opcode == fibrin.modules.vm.vm_opcode_jump_false() {
+            instruction.b
+        } else if instruction.opcode == fibrin.modules.vm.vm_opcode_return() {
+            std.u64.MAX
+        } else {
+            current + 1u64
+        }
+        let successor_b = if instruction.opcode == fibrin.modules.vm.vm_opcode_jump_false() {
+            current + 1u64
+        } else {
+            std.u64.MAX
+        }
+        for successor_index in 0..2u64 {
+            let target = if successor_index == 0u64 { successor_a } else { successor_b }
+            if target == std.u64.MAX { continue }
+            let changed_input = false
+            if target != 0u64 {
+                for register in 0..program.register_count {
+                    let target_index = target * program.register_count + register
+                    let available = definitely_in[target_index] &&
+                        definitely_out[current * program.register_count + register]
+                    if definitely_in[target_index] != available {
+                        definitely_in[target_index] = available
+                        changed_input = true
+                    }
+                }
+            }
+            if changed_input && !queued[target] {
+                init_pending.push(target)
+                queued[target] = true
+            }
+        }
+    }
+    for index in 0..instruction_count {
+        if !reachable[index] { continue }
+        let instruction = program.instructions[index]
+        for operand in 0..3u64 {
+            if vm_instruction_reads_register(instruction.opcode, operand) {
+                let register = if operand == 0u64 { instruction.a }
+                    else if operand == 1u64 { instruction.b }
+                    else { instruction.c }
+                let state_index = index * program.register_count + register
+                if !definitely_in[state_index] {
+                    return "instruction ${index} reads register ${register} before initialization"
+                }
+            }
+        }
+    }
+    ""
+}
+

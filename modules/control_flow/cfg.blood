@@ -84,7 +84,7 @@ priv fn cfg_is_bool_param(ast: Ast, function: u64, name: str) -> bool {
 priv fn cfg_is_bool_condition(ast: Ast, function: u64, node_id: u64) -> bool {
     let node = ast.nodes[node_id]
     if node.kind is .Boolean { return true }
-    if cfg_is_grouping_tuple(ast, node_id) {
+    if ast_is_grouping_tuple(ast, node_id) {
         return cfg_is_bool_condition(ast, function, node.children[0])
     }
     if node.kind is .Name { return cfg_is_bool_param(ast, function, node.name) }
@@ -97,12 +97,6 @@ priv fn cfg_is_bool_condition(ast: Ast, function: u64, node_id: u64) -> bool {
         cfg_is_integer_expression(
             ast, function, cfg_function_body(ast, function), node.children[1],
         )
-}
-
-priv fn cfg_is_grouping_tuple(ast: Ast, node_id: u64) -> bool {
-    let node = ast.nodes[node_id]
-    node.kind is .Tuple && node.children.len() == 1 &&
-        !ast.source[node.span.lo..node.span.hi].contains(",")
 }
 
 priv fn cfg_function_body(ast: Ast, function: u64) -> u64 {
@@ -164,7 +158,7 @@ priv fn cfg_is_integer_expression(
     node_id: u64,
 ) -> bool {
     let node = ast.nodes[node_id]
-    if cfg_is_grouping_tuple(ast, node_id) {
+    if ast_is_grouping_tuple(ast, node_id) {
         return cfg_is_integer_expression(ast, function, body, node.children[0])
     }
     if node.kind is .Number {
@@ -687,4 +681,11 @@ test "CFG refuses effectful or ownership-sensitive functions with a reason" {
     let graph = cfg_analyze_function(ast, function)
     assert !graph.eligible
     assert graph.reason != ""
+}
+
+priv fn transform_cfg_target(graph: FlowGraph, from: u64, kind: FlowEdgeKind) -> u64 {
+    for edge in graph.edges {
+        if edge.from == from && edge.kind == kind { return edge.to }
+    }
+    std.u64.MAX
 }

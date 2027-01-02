@@ -1,15 +1,12 @@
 namespace fibrin
 
-// All AST rewrites use the same generation and parse-back boundary. This
-// keeps malformed output from escaping an individual transformation pass.
 pub fn generate_validated_source(ast: Ast, compact: bool) -> str fails { FrontendError } {
     let output = ast_generate_source(ast, compact)?
-    let _ = parse_ast(output)?
+    let _ = frontend_parse(output)?
     output
 }
 
-// Text-based passes share the same validation boundary as AST-based passes.
 pub fn validate_generated_source(source: str) -> str fails { FrontendError } {
-    let _ = parse_ast(source)?
+    let _ = frontend_parse(source)?
     source.clone()
 }

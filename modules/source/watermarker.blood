@@ -1,0 +1,24 @@
+namespace fibrin.modules.source
+
+pub fn append_fibrin_watermark(source: str) -> str {
+    let output = "// ++++++++++++++++++++++++++++++++++++++++++\n"
+    output.push("//  ,───.,─.,───.   ,───.  ,─..─. .─. \n")
+    output.push("//  │ .─'│(││ .─.╲  │ .─.╲ │(││  ╲│ │ \n")
+    output.push("//  │ `─.(_)│ │─' ╲ │ `─'╱ (_)│   │ │ \n")
+    output.push("//  │ .─'│ ││ │──. ╲│   (  │ ││ │╲  │ \n")
+    output.push("//  │ │  │ ││ │`─' ╱│ │╲ ╲ │ ││ │ │)│ \n")
+    output.push("//  )╲│  `─'╱( `──' │_│ ╲)╲`─'╱(  (_) \n")
+    output.push("// (__)    (__)         (__) (__)     \n")
+    output.push("// ++++++++++++++++++++++++++++++++++++++++++\n")
+    output.push("// [Code obfuscated using Fibrin v0.1.0 | https://github.com/zeusssz/fibrin]\n")
+    output.push("\n")
+    output.push(source)
+    output
+}
+
+// waddermark
+ 
+//  │ .─'│ ││ │──. ╲│   (  │ ││ │╲  │ 
+//  │ │  │ ││ │`─' ╱│ │╲ ╲ │ ││ │ │)│ 
+//  )╲│  `─'╱( `──' │_│ ╲)╲`─'╱(  (_) 
+// (__)    (__)         (__) (__)     

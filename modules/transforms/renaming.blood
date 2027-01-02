@@ -724,12 +724,12 @@ priv fn semantic_symbol_kind_name(kind: AstSymbolKind) -> str {
 
 priv fn rename_with_semantics(
     source: str,
+    ast: Ast,
+    model: SemanticModel,
     preserve: [str],
     mut names: NameAllocator,
     rename_private_functions: bool,
 ) -> (str, u64, u64, u64, str) fails { FrontendError } {
-    let ast = parse_ast(source)?
-    let model = analyze_ast(ast)
     let edits: Vec<Edit> = []
     let mapping: str = "blood-obf symbol mapping v1\n# symbol_id\tkind\toriginal\tobfuscated\tdeclaration_byte\n"
     let renamed: u64 = 0

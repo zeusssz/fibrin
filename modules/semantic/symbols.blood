@@ -1,0 +1,107 @@
+namespace fibrin
+
+@derive(Copy, Eq, std.Show)
+pub enum AstSymbolKind {
+    Function
+    Type
+    Constant
+    Global
+    Field
+    Variant
+    Generic
+    Parameter
+    Local
+    Pattern
+}
+
+@derive(Copy)
+pub struct AstScope {
+    pub id: u64
+    pub parent: u64
+    pub owner: u64
+}
+
+pub struct AstSymbol {
+    pub id: u64
+    pub name: str
+    pub declaration: u64
+    pub span: AstSpan
+    pub scope: u64
+    pub visible_from: u64
+    pub kind: AstSymbolKind
+    pub visibility: AstVisibility
+    pub pattern_field: str = ""
+}
+
+@derive(Copy)
+pub struct AstReference {
+    pub node: u64
+    pub symbol: u64
+    pub span: AstSpan
+}
+
+pub struct SemanticModel {
+    pub scopes: Vec<AstScope>
+    pub symbols: Vec<AstSymbol>
+    pub references: Vec<AstReference>
+    pub unresolved: u64
+}
+
+priv fn semantic_scope(mut model: SemanticModel, parent: u64, owner: u64) -> u64 {
+    let id = model.scopes.len()
+    model.scopes.push(AstScope { id, parent, owner })
+    id
+}
+
+priv fn semantic_add_symbol(
+    mut model: SemanticModel,
+    name: str,
+    declaration: u64,
+    span: AstSpan,
+    scope: u64,
+    visible_from: u64,
+    kind: AstSymbolKind,
+    visibility: AstVisibility,
+) -> u64 {
+    let id = model.symbols.len()
+    model.symbols.push(AstSymbol {
+        id,
+        name: name.clone(),
+        declaration,
+        span,
+        scope,
+        visible_from,
+        kind,
+        visibility,
+    })
+    id
+}
+
+priv fn semantic_is_global_decl(kind: AstKind) -> bool {
+    kind is .Function || kind is .Struct || kind is .Enum || kind is .Trait ||
+        kind is .TypeAlias || kind is .Constant || kind is .Service || kind is .Layer
+}
+
+priv fn semantic_is_type_decl(kind: AstKind) -> bool {
+    kind is .Struct || kind is .Enum || kind is .Trait || kind is .TypeAlias
+}
+
+priv fn semantic_ancestor(model: SemanticModel, ancestor: u64, scope: u64) -> bool {
+    let at = scope
+    while at != std.u64.MAX {
+        if at == ancestor { return true }
+        if at >= model.scopes.len() { return false }
+        at = model.scopes[at].parent
+    }
+    false
+}
+
+priv fn semantic_scope_depth(model: SemanticModel, scope: u64) -> u64 {
+    let depth: u64 = 0
+    let at = scope
+    while at != std.u64.MAX && at < model.scopes.len() {
+        depth += 1
+        at = model.scopes[at].parent
+    }
+    depth
+}

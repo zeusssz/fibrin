@@ -1,0 +1,37 @@
+namespace fibrin
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Word
+    Number
+    String
+    Character
+    Punctuation
+}
+
+@derive(Copy, Eq)
+pub struct Token {
+    pub kind: TokenKind
+    pub lo: u64
+    pub hi: u64
+    pub newline_before: bool
+    pub interpolated: bool = false
+}
+
+pub struct Lexed {
+    pub tokens: Vec<Token>
+    pub pairs: Vec<u64>
+}
+
+pub fn token_text(source: str, token: Token) -> view str from { source } {
+    source[token.lo..token.hi]
+}
+
+
+pub fn is_word(source: str, token: Token, want: str) -> bool {
+    token.kind is .Word && token_text(source, token) == want
+}
+
+pub fn is_punct(source: str, token: Token, want: str) -> bool {
+    token.kind is .Punctuation && token_text(source, token) == want
+}

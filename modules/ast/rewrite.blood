@@ -1,0 +1,71 @@
+namespace fibrin
+
+priv fn ast_add_generated(
+    mut ast: Ast,
+    kind: AstKind,
+    name: str,
+    op: str,
+    move children: Vec<u64>,
+) -> u64 {
+    let span = AstSpan { lo: 0, hi: 0 }
+    let id = ast.nodes.len()
+    ast.nodes.push(AstNode {
+        kind,
+        span,
+        name_span: span,
+        name: name.clone(),
+        op: op.clone(),
+        children,
+        generated: true,
+    })
+    for child in ast.nodes[id].children {
+        ast.nodes[child].parent = id
+    }
+    id
+}
+
+priv fn ast_add_generated_leaf(mut ast: Ast, kind: AstKind, name: str) -> u64 {
+    ast_add_generated(mut ast, kind, name, "", [])
+}
+
+priv fn ast_replace_node(mut ast: Ast, old_id: u64, new_id: u64) {
+    let original_span = ast.nodes[old_id].span
+    let original_parent = ast.nodes[old_id].parent
+    ast.nodes[new_id].span = original_span
+    ast.nodes[new_id].name_span = original_span
+    ast.nodes[new_id].parent = original_parent
+    if original_parent == std.u64.MAX {
+        ast.root = new_id
+        return
+    }
+    for i in 0..ast.nodes[original_parent].children.len() {
+        if ast.nodes[original_parent].children[i] == old_id {
+            ast.nodes[original_parent].children[i] = new_id
+            break
+        }
+    }
+    ast.nodes[old_id].parent = std.u64.MAX
+}
+
+priv fn ast_clone_expression(mut ast: Ast, original_id: u64) -> u64 {
+    let original = ast.nodes[original_id]
+    if ast_is_grouping_tuple(ast, original_id) {
+        let child_id = original.children[0]
+        return ast_clone_expression(mut ast, child_id)
+    }
+    let original_kind = original.kind
+    let original_name = original.name.clone()
+    let original_op = original.op.clone()
+    let original_children = original.children.clone()
+    let children: Vec<u64> = []
+    for child in original_children {
+        children.push(ast_clone_expression(mut ast, child))
+    }
+    ast_add_generated(
+        mut ast,
+        original_kind,
+        original_name,
+        original_op,
+        move children,
+    )
+}

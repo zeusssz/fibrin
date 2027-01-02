@@ -1,0 +1,344 @@
+namespace fibrin
+
+priv fn vm_wrapper_scalar_argument(expression: str, type_name: str) -> str {
+    if type_name == "bool" {
+        "if ${expression} { 1u64 } else { 0u64 }"
+    } else if type_name == "u64" {
+        expression.clone()
+    } else if vm_integer_width_bits(type_name) > 0u64 {
+        "${expression}.to_u64()"
+    } else {
+        "0u64"
+    }
+}
+
+priv fn vm_wrapper_arguments(ast: Ast, function: u64) -> str {
+    let arguments: str = "["
+    let first = true
+    let module_name = ast_namespace_at(ast, ast.nodes[function].span.lo)
+    for child in ast.nodes[function].children {
+        let parameter = ast.nodes[child]
+        if !(parameter.kind is .Parameter) { continue }
+        let ty = vm_declaration_type(ast, child)
+        let width = vm_parameter_width(ast, function, child)
+        if ty == "bool" {
+            if !first { arguments.push(", ") }
+            arguments.push("if ${parameter.name} { 1u64 } else { 0u64 }")
+            first = false
+        } else if vm_integer_width_bits(ty) > 0u64 {
+            if !first { arguments.push(", ") }
+            arguments.push(vm_wrapper_scalar_argument(parameter.name, ty))
+            first = false
+        } else if vm_tuple_scalar_width(ty) > 0u64 {
+            for slot in 0u64..width {
+                if !first { arguments.push(", ") }
+                let expression = "${parameter.name}.${slot}"
+                arguments.push(vm_wrapper_scalar_argument(expression, vm_tuple_scalar_type(ty, slot)))
+                first = false
+            }
+        } else if vm_array_scalar_width(ty) > 0u64 {
+            let element_type = vm_array_scalar_type(ty)
+            for slot in 0u64..width {
+                if !first { arguments.push(", ") }
+                let expression = "${parameter.name}[${slot}u64]"
+                arguments.push(vm_wrapper_scalar_argument(expression, element_type))
+                first = false
+            }
+        } else if vm_unit_enum_declaration(ast, function, ty) != std.u64.MAX {
+            let enum_id = vm_unit_enum_declaration(ast, function, ty)
+            let encoded: str = "match ${parameter.name} { "
+            let tag: u64 = 0u64
+            for member_id in ast.nodes[enum_id].children {
+                let member = ast.nodes[member_id]
+                if !(member.kind is .Variant) { continue }
+                encoded.push(".${member.name} => ${tag}u64, ")
+                tag += 1u64
+            }
+            encoded.push("}")
+            if !first { arguments.push(", ") }
+            arguments.push(encoded)
+            first = false
+        } else {
+            for declaration in 0..ast.nodes.len() {
+                let structure = ast.nodes[declaration]
+                if !(structure.kind is .Struct) || structure.name != ty ||
+                    ast_namespace_at(ast, structure.span.lo) != module_name
+                { continue }
+                for member_id in structure.children {
+                    let member = ast.nodes[member_id]
+                    if !(member.kind is .Field) { continue }
+                    let field_type = vm_declaration_type(ast, member_id)
+                    if !vm_scalar_type(field_type) { continue }
+                    if !first { arguments.push(", ") }
+                    let expression = "${parameter.name}.${member.name}"
+                    arguments.push(vm_wrapper_scalar_argument(expression, field_type))
+                    first = false
+                }
+            }
+        }
+    }
+    arguments.push("]")
+    arguments
+}
+
+priv fn vm_wrapper_text(
+    source: str,
+    ast: Ast,
+    function: u64,
+    helper_name: str,
+    blob_expression: str,
+    entry_table_expression: str,
+    entry_slot: u64,
+    program: VmProgram,
+    mut names: NameAllocator,
+) -> (Edit, str) {
+    let body = vm_function_body(ast, function)
+    let function_node = ast.nodes[function]
+    let prefix = source[function_node.span.lo..ast.nodes[body].span.lo].clone()
+    let arguments = vm_wrapper_arguments(ast, function)
+
+    let start_name = fresh_name(mut names, .Generated)
+    let end_name = fresh_name(mut names, .Generated)
+    let register_count_name = fresh_name(mut names, .Generated)
+    let expected_word_count_name = fresh_name(mut names, .Generated)
+
+    let start_slot = entry_slot
+    let end_slot = entry_slot + 1u64
+    let register_slot = entry_slot + 2u64
+    let words_slot = entry_slot + 3u64
+
+    let result_type = vm_return_type(ast, function, body)
+    let raw_call = "${helper_name}(${blob_expression}[${start_name}..${end_name}], ${arguments}, ${register_count_name}, ${expected_word_count_name})"
+    let call = if result_type == "bool" {
+        "${raw_call} != 0u64"
+    } else if result_type == "i64" {
+        "${raw_call}.to_i64()"
+    } else if result_type == "i8" {
+        "${raw_call}.to_i64().to_i8()"
+    } else if result_type == "i16" {
+        "${raw_call}.to_i64().to_i16()"
+    } else if result_type == "i32" {
+        "${raw_call}.to_i64().to_i32()"
+    } else if result_type == "u8" {
+        "${raw_call}.to_u8()"
+    } else if result_type == "u16" {
+        "${raw_call}.to_u16()"
+    } else if result_type == "u32" {
+        "${raw_call}.to_u32()"
+    } else {
+        raw_call
+    }
+
+    let replacement = "${prefix}{
+    if ${words_slot}u64 >= ${entry_table_expression}.len() { assert(false) }
+    let ${start_name}: u64 = ${entry_table_expression}[${start_slot}u64]
+    let ${end_name}: u64 = ${entry_table_expression}[${end_slot}u64]
+    let ${register_count_name}: u64 = ${entry_table_expression}[${register_slot}u64]
+    let ${expected_word_count_name}: u64 = ${entry_table_expression}[${words_slot}u64]
+    if ${start_name} >= ${end_name} || ${end_name} > ${blob_expression}.len() || ${register_count_name} == 0u64 || ${register_count_name} > 65536u64 || ${expected_word_count_name} == 0u64 || ${expected_word_count_name} > 8000000u64 { assert(false) }
+    ${call}
+}
+"
+    let listing = vm_instruction_listing(program, function_node.name)
+    (
+        Edit { lo: function_node.span.lo, hi: function_node.span.hi, text: replacement },
+        listing,
+    )
+}
+
+pub fn transform_virtualization(
+    source: str,
+    seed: u64,
+    mut names: NameAllocator,
+) -> (str, u64, u64, u64, str) fails { FrontendError } {
+    let ast = frontend_parse(source)?
+    let model = analyze_ast(ast)
+    let program_ir = build_program_ir(ast, model)
+    let original_nodes = ast.nodes.len()
+    let eligible: u64 = 0u64
+    let virtualized: u64 = 0u64
+    let skipped: u64 = 0u64
+    let edits: Vec<Edit> = []
+    let used_opcodes: Vec<u64> = []
+    let runtime_seed = vm_namespace_encoding_seed(seed, "fibrin.program")
+
+    for function in 0..original_nodes {
+        if !(ast.nodes[function].kind is .Function) { continue }
+        if vm_eligibility_reason(ast, model, function) != "" ||
+            program_ir_is_recursive(program_ir, function)
+        { continue }
+        let body = vm_function_body(ast, function)
+        if body == std.u64.MAX { continue }
+        let program = vm_prepare_program(ast, model, function, body)
+        let layout_seed = vm_function_encoding_seed(
+            runtime_seed,
+            ast.nodes[function].span.lo,
+            ast.nodes[function].span.hi,
+        )
+        let layout_reason = vm_reorder_program_blocks(mut program, layout_seed)
+        if layout_reason != "" || program.reason != "" ||
+            vm_verify_program(program, vm_parameter_count(ast, function)) != ""
+        { continue }
+        let preflight_width = vm_record_width(runtime_seed)
+        if preflight_width == 0u64 || program.instructions.len() > 1000000u64 ||
+            program.instructions.len() > 8000000u64 / preflight_width
+        {
+            continue
+        }
+        if !vm_program_encoding_round_trips(program, runtime_seed) { continue }
+        for opcode in vm_used_opcodes(program) {
+            let found = false
+            for current in used_opcodes {
+                if current == opcode { found = true; break }
+            }
+            if !found { used_opcodes.push(opcode) }
+        }
+    }
+
+    let report: str = "program IR: ${program_ir.functions.len()} functions, ${program_ir.calls.len()} resolved direct calls, ${program_ir.external_calls} external calls, ${program_ir.unresolved_calls} unresolved calls, ${program_ir.recursive_function_count} recursive functions\n"
+    let blob: str = ""
+    let entry_values: str = "["
+    let entry_slot: u64 = 0u64
+    let runtime_namespace = "fibrin_vm_${seed}"
+    let namespace_suffix: u64 = 0u64
+    let namespace_conflict = true
+    while namespace_conflict {
+        namespace_conflict = false
+        for child in ast.nodes[ast.root].children {
+            let node = ast.nodes[child]
+            if node.kind is .Namespace && node.name == runtime_namespace {
+                namespace_conflict = true
+                break
+            }
+        }
+        if namespace_conflict {
+            namespace_suffix += 1u64
+            runtime_namespace = "fibrin_vm_${seed}_${namespace_suffix}"
+        }
+    }
+
+    let helper_name = fresh_name(mut names, .Generated)
+    let blob_name = fresh_name(mut names, .Generated)
+    let entry_table_name = fresh_name(mut names, .Generated)
+    let qualified_helper = "${runtime_namespace}.${helper_name}"
+    let qualified_blob = "${runtime_namespace}.${blob_name}"
+    let qualified_entry_table = "${runtime_namespace}.${entry_table_name}"
+    let dispatch_order = vm_dispatch_order_for(runtime_seed, used_opcodes.view_of())
+    if dispatch_order.len() == 0u64 {
+        report.push("VM skipped: no runtime opcodes were discovered; source retained unchanged.\n")
+        return (source.clone(), 0u64, 0u64, 0u64, report)
+    }
+
+    for function in 0..original_nodes {
+        if !(ast.nodes[function].kind is .Function) { continue }
+        let function_name = ast.nodes[function].name
+        let function_id = program_ir_function_id(program_ir, function)
+        if program_ir_is_recursive(program_ir, function) {
+            skipped += 1u64
+            report.push("${function_name}: skipped: recursive call-graph component requires VM CALL/RET support (stable function ID ${function_id})\n")
+            continue
+        }
+        let reason = vm_eligibility_reason(ast, model, function)
+        if reason != "" {
+            skipped += 1u64
+            report.push("${function_name}: skipped: ${reason}\n")
+            continue
+        }
+        let body = vm_function_body(ast, function)
+        if body == std.u64.MAX {
+            skipped += 1u64
+            report.push("${function_name}: skipped: function body is not represented\n")
+            continue
+        }
+        let program = vm_prepare_program(ast, model, function, body)
+        let layout_seed = vm_function_encoding_seed(
+            runtime_seed,
+            ast.nodes[function].span.lo,
+            ast.nodes[function].span.hi,
+        )
+        let layout_reason = vm_reorder_program_blocks(mut program, layout_seed)
+        if layout_reason != "" {
+            skipped += 1u64
+            report.push("${function_name}: skipped: ${layout_reason}\n")
+            continue
+        }
+        let verification_reason = vm_verify_program(
+            program,
+            vm_parameter_count(ast, function),
+        )
+        if verification_reason != "" {
+            skipped += 1u64
+            report.push("${function_name}: skipped: bytecode verification failed: ${verification_reason}\n")
+            continue
+        }
+        eligible += 1u64
+        if !vm_program_encoding_round_trips(program, runtime_seed) {
+            skipped += 1u64
+            report.push("${function_name}: skipped: encoded bytecode failed round-trip verification\n")
+            continue
+        }
+
+        let record_width = vm_record_width(runtime_seed)
+        if record_width == 0u64 || program.instructions.len() > 1000000u64 ||
+            program.instructions.len() > 8000000u64 / record_width
+        {
+            skipped += 1u64
+            report.push("${function_name}: skipped: encoded instruction stream exceeds the runtime size limit\n")
+            continue
+        }
+        let expected_word_count = program.instructions.len() * record_width
+        let encoded_literal = vm_encode_program(program, runtime_seed)
+        if encoded_literal.len() < 2u64 {
+            skipped += 1u64
+            report.push("${function_name}: skipped: encoder returned malformed text\n")
+            continue
+        }
+        let encoded_program: str = encoded_literal[1u64..encoded_literal.len() - 1u64].clone()
+        let blob_start = blob.len()
+        let blob_end = blob_start + encoded_program.len()
+        blob.push(encoded_program)
+
+        let register_count = if program.register_count == 0u64 {
+            1u64
+        } else {
+            program.register_count
+        }
+        entry_values.push("${blob_start}u64,${blob_end}u64,${register_count}u64,${expected_word_count}u64,")
+
+        let (edit, listing) = vm_wrapper_text(
+            source,
+            ast,
+            function,
+            qualified_helper,
+            qualified_blob,
+            qualified_entry_table,
+            entry_slot,
+            program,
+            mut names,
+        )
+        edits.push(edit)
+        report.push(listing)
+        report.push("${function_name}: bytecode verified; stable function ID ${function_id}; seed-driven basic-block layout considered; assigned program VM entry ${entry_slot / 4u64} (${program.instructions.len()} instructions)\n")
+        virtualized += 1u64
+        entry_slot += 4u64
+    }
+
+    if virtualized == 0u64 {
+        return (source.clone(), eligible, 0u64, skipped, report)
+    }
+
+    entry_values.push("]")
+    let output = apply_edits(source, edits)?
+    let with_runtime = output.clone()
+    with_runtime.push("\nnamespace ${runtime_namespace}\npub const ${blob_name}: str = \"${blob}\"\npub const ${entry_table_name}: [u64; ${entry_slot}] = ${entry_values}\n")
+    with_runtime.push(vm_runtime_source(
+        helper_name,
+        runtime_namespace,
+        runtime_seed,
+        dispatch_order.view_of(),
+        mut names,
+    ))
+    report.push("shared program VM image: ${virtualized} function entries, ${blob.len()} encoded bytes, one interpreter and one entry table\n")
+    let _ = parse_ast(with_runtime)?
+    (with_runtime, eligible, virtualized, skipped, report)
+}

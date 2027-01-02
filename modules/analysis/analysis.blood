@@ -1,0 +1,20 @@
+namespace fibrin
+
+
+pub struct ProgramAnalysis {
+    pub ast: Ast
+    pub semantic: SemanticModel
+    pub ir: ProgramIR
+}
+
+pub fn analyze_program(move ast: Ast) -> ProgramAnalysis {
+    let semantic = analyze_ast(ast.clone())
+    let ir = build_program_ir(ast.clone(), semantic.clone())
+    ProgramAnalysis { ast, semantic, ir }
+}
+
+pub fn analyze_program_source(source: str) -> ProgramAnalysis fails { FrontendError } {
+    let ast = frontend_parse(source)?
+    analyze_program(move ast)
+}
+

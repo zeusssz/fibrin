@@ -1,0 +1,140 @@
+namespace fibrin
+
+priv fn ast_enclosing_private_constant(ast: Ast, node_id: u64) -> bool {
+    let at = node_id
+    while at != std.u64.MAX {
+        if at >= ast.nodes.len() { return false }
+        let node = ast.nodes[at]
+        if node.kind is .Constant { return node.visibility is .Private }
+        if node.kind is .Function { return false }
+        at = node.parent
+    }
+    false
+}
+
+
+priv fn ast_enclosing_type_alias(ast: Ast, node_id: u64) -> bool {
+    let at = node_id
+    while at != std.u64.MAX {
+        if at >= ast.nodes.len() { return false }
+        let node = ast.nodes[at]
+        if node.kind is .TypeAlias { return true }
+        if node.kind is .Function || node.kind is .Constant { return false }
+        at = node.parent
+    }
+    false
+}
+
+
+priv fn ast_enclosing_function(ast: Ast, declaration: u64) -> u64 {
+    let at = ast.nodes[declaration].parent
+    while at != std.u64.MAX {
+        if at >= ast.nodes.len() { return std.u64.MAX }
+        if ast.nodes[at].kind is .Function { return at }
+        at = ast.nodes[at].parent
+    }
+    std.u64.MAX
+}
+
+
+priv fn ast_token_index(ast: Ast, span: AstSpan) -> Option<u64> {
+    for i in 0..ast.tokens.len() {
+        if ast.tokens[i].lo == span.lo && ast.tokens[i].hi == span.hi {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+
+priv fn ast_parameter_is_mutable(ast: Ast, parameter_id: u64) -> bool {
+    if parameter_id >= ast.nodes.len() { return false }
+    let parameter = ast.nodes[parameter_id]
+    parameter.kind is .Parameter && parameter.parameter_mode == "mut"
+}
+
+
+
+priv fn ast_is_grouping_tuple(ast: Ast, node_id: u64) -> bool {
+    if node_id >= ast.nodes.len() { return false }
+    let node = ast.nodes[node_id]
+    node.kind is .Tuple && node.children.len() == 1u64 &&
+        !ast.source[node.span.lo..node.span.hi].contains(",")
+}
+
+// Namespace/function-key queries are AST facts shared by semantic analysis,
+// transformations, project processing, and the VM.
+priv fn ast_namespace_at(ast: Ast, at: u64) -> str {
+    let current: str = ""
+    for child in ast.nodes[ast.root].children {
+        let node = ast.nodes[child]
+        if node.span.lo > at { break }
+        if node.kind is .Namespace { current = node.name.clone() }
+    }
+    current
+}
+
+priv fn ast_namespace_insert_at(ast: Ast, wanted: str) -> u64 {
+    let current: str = ""
+    for child in ast.nodes[ast.root].children {
+        let node = ast.nodes[child]
+        if node.kind is .Namespace {
+            if current == wanted { return node.span.lo }
+            current = node.name.clone()
+        }
+    }
+    ast.source.len()
+}
+
+priv fn ast_function_key(ast: Ast, function: u64) -> str {
+    if function >= ast.nodes.len() || !(ast.nodes[function].kind is .Function) { return "" }
+    let r#namespace = ast_namespace_at(ast, ast.nodes[function].span.lo)
+    if r#namespace == "" { return ast.nodes[function].name.clone() }
+    "${r#namespace}::${ast.nodes[function].name}"
+}
+
+// Validate the tree shape and all source-backed spans before ASTs cross
+// subsystem boundaries or generated source is accepted. Generated nodes use
+// the zero-width span (0, 0).
+pub fn ast_validate(ast: Ast) -> bool {
+    if ast.root >= ast.nodes.len() || !(ast.nodes[ast.root].kind is .Module) { return false }
+    if ast.nodes[ast.root].parent != std.u64.MAX { return false }
+    if ast.tokens.len() != ast.pairs.len() { return false }
+    for index in 0..ast.nodes.len() {
+        let node = ast.nodes[index]
+        if node.span.lo > node.span.hi || node.span.hi > ast.source.len() { return false }
+        if node.name_span.lo > node.name_span.hi || node.name_span.hi > ast.source.len() {
+            if !node.generated { return false }
+        }
+        if index != ast.root && node.parent != std.u64.MAX &&
+            node.parent >= ast.nodes.len() { return false }
+        for child in node.children {
+            if child >= ast.nodes.len() || ast.nodes[child].parent != index { return false }
+        }
+    }
+    // AST rewrites retain replaced arena nodes as detached historical nodes.
+    // Verify the active root tree has no cycles or duplicate child edges, but
+    // do not require every arena slot to remain reachable.
+    let visited = Vec.filled<bool>(ast.nodes.len(), false)
+    let pending: Vec<u64> = [ast.root]
+    visited[ast.root] = true
+    let cursor: u64 = 0u64
+    while cursor < pending.len() {
+        let node_id = pending[cursor]
+        cursor += 1u64
+        for child in ast.nodes[node_id].children {
+            if child >= visited.len() || visited[child] { return false }
+            visited[child] = true
+            pending.push(child)
+        }
+    }
+    for index in 0..ast.tokens.len() {
+        let token = ast.tokens[index]
+        if token.lo > token.hi || token.hi > ast.source.len() { return false }
+        let pair = ast.pairs[index]
+        if pair != std.u64.MAX && (pair >= ast.pairs.len() || ast.pairs[pair] != index) {
+            return false
+        }
+    }
+    true
+}

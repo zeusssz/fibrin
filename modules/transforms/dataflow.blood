@@ -1,0 +1,201 @@
+namespace fibrin
+
+priv fn transform_data_flow(
+    source: str,
+    mut names: NameAllocator,
+) -> (str, u64, u64) fails { FrontendError } {
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let original_nodes = ast.nodes.len()
+    let operand_materializations: u64 = 0
+    let dependency_materializations: u64 = 0
+    for node_id in 0..original_nodes {
+        let node_kind = ast.nodes[node_id].kind
+        let node_children = ast.nodes[node_id].children.clone()
+        let node_op = ast.nodes[node_id].op.clone()
+        if !(node_kind is .Binary) || node_children.len() != 2 ||
+            !dataflow_is_arithmetic(node_op)
+        { continue }
+        let value_node = dataflow_value_position(ast, node_id)
+        let parent_id = ast.nodes[value_node].parent
+        if parent_id == std.u64.MAX || parent_id >= ast.nodes.len() { continue }
+        let parent = ast.nodes[parent_id]
+        let is_initializer = if parent.kind is .Let {
+            let parent_children = parent.children
+            for child in parent_children {
+                if !(ast.nodes[child].kind is .Type) { break child == value_node }
+            } else { false }
+        } else {
+            false
+        }
+        let is_block_tail: bool = false
+        if parent.kind is .Block && parent.children.len() > 0 {
+            is_block_tail = parent.children[parent.children.len() - 1u64] == value_node
+        }
+        let is_return_value: bool = false
+        if parent.kind is .Return && parent.children.len() == 1u64 {
+            is_return_value = parent.children[0] == value_node
+        }
+        let assignment_type: str = ""
+        let is_assignment_value: bool = false
+        if parent.kind is .Binary && parent.op == "=" &&
+            parent.children.len() == 2u64 && parent.children[1] == value_node
+        {
+            let assignment_target = dataflow_unwrap_expression(ast, parent.children[0])
+            if ast.nodes[assignment_target].kind is .Name &&
+                dataflow_name_is_typed_integer(ast, model, assignment_target)
+            {
+                is_assignment_value = true
+                assignment_type = dataflow_name_integer_type(ast, model, assignment_target)
+            }
+        }
+        if !is_initializer && !is_block_tail && !is_return_value && !is_assignment_value {
+            continue
+        }
+        let function = ast_enclosing_function(ast, node_id)
+        if function == std.u64.MAX { continue }
+        let left_id = dataflow_unwrap_expression(ast, node_children[0])
+        let right_id = dataflow_unwrap_expression(ast, node_children[1])
+        let left_kind = ast.nodes[left_id].kind
+        let right_kind = ast.nodes[right_id].kind
+        let left_op = ast.nodes[left_id].op.clone()
+        let right_op = ast.nodes[right_id].op.clone()
+        if left_kind is .Binary && dataflow_is_arithmetic(left_op) &&
+            right_kind is .Binary && dataflow_is_arithmetic(right_op) &&
+            dataflow_node_is_integer_expr(source, ast, model, left_id) &&
+            dataflow_node_is_integer_expr(source, ast, model, right_id)
+        {
+            let expression_type = dataflow_integer_expr_type(ast, model, node_id)
+            let expression_type = if expression_type != "" { expression_type } else { assignment_type.clone() }
+            let left_type = dataflow_integer_expr_type(ast, model, left_id)
+            let right_type = dataflow_integer_expr_type(ast, model, right_id)
+            let left_type = if left_type != "" { left_type } else { expression_type.clone() }
+            let right_type = if right_type != "" { right_type } else { expression_type.clone() }
+            if left_type == "" || right_type == "" || left_type != right_type ||
+                !cfg_is_integer_type(left_type)
+            { continue }
+            let left_name = fresh_name(mut names, .Generated)
+            let right_name = fresh_name(mut names, .Generated)
+            let left_type_node = ast_add_generated_leaf(mut ast, .Type, left_type)
+            let right_type_node = ast_add_generated_leaf(mut ast, .Type, right_type)
+            let left_value = ast_clone_expression(mut ast, left_id)
+            let right_value = ast_clone_expression(mut ast, right_id)
+            let left_binding = ast_add_generated(mut ast, .Let, left_name, "", [left_type_node, left_value])
+            let right_binding = ast_add_generated(mut ast, .Let, right_name, "", [right_type_node, right_value])
+            let left_ref = ast_add_generated_leaf(mut ast, .Name, left_name)
+            let right_ref = ast_add_generated_leaf(mut ast, .Name, right_name)
+            let expression = ast_add_generated(
+                mut ast, .Binary, "", node_op, [left_ref, right_ref],
+            )
+            let block = ast_add_generated(
+                mut ast, .Block, "", "", [left_binding, right_binding, expression],
+            )
+            ast_replace_node(mut ast, node_id, block)
+            operand_materializations += 1u64
+            dependency_materializations += 1u64
+            continue
+        }
+        if dataflow_is_inert_integer_leaf(source, ast, model, left_id) &&
+            dataflow_is_inert_integer_leaf(source, ast, model, right_id)
+        {
+            let left_type = dataflow_integer_expr_type(ast, model, left_id)
+            let right_type = dataflow_integer_expr_type(ast, model, right_id)
+            let inferred_expression_type = dataflow_integer_expr_type(ast, model, node_id)
+            let expression_type = if inferred_expression_type != "" {
+                inferred_expression_type
+            } else { assignment_type.clone() }
+            let left_type = if left_type != "" { left_type } else { expression_type.clone() }
+            let right_type = if right_type != "" { right_type } else { expression_type.clone() }
+            if left_type == "" || right_type == "" ||
+                left_type != right_type || !cfg_is_integer_type(left_type)
+            { continue }
+            let left_name = fresh_name(mut names, .Generated)
+            let right_name = fresh_name(mut names, .Generated)
+            let left_type_node = ast_add_generated_leaf(mut ast, .Type, left_type)
+            let right_type_node = ast_add_generated_leaf(mut ast, .Type, right_type)
+            let left_value = ast_clone_expression(mut ast, left_id)
+            let right_value = ast_clone_expression(mut ast, right_id)
+            let left_binding = ast_add_generated(mut ast, .Let, left_name, "", [left_type_node, left_value])
+            let right_binding = ast_add_generated(mut ast, .Let, right_name, "", [right_type_node, right_value])
+            let left_ref = ast_add_generated_leaf(mut ast, .Name, left_name)
+            let right_ref = ast_add_generated_leaf(mut ast, .Name, right_name)
+            let expression = ast_add_generated(
+                mut ast,
+                .Binary,
+                "",
+                node_op,
+                [left_ref, right_ref],
+            )
+            let block = ast_add_generated(
+                mut ast,
+                .Block,
+                "",
+                "",
+                [left_binding, right_binding, expression],
+            )
+            ast_replace_node(mut ast, node_id, block)
+            operand_materializations += 1
+            continue
+        }
+        let nested_id = if left_kind is .Binary && dataflow_is_arithmetic(left_op) {
+            left_id
+        } else if right_kind is .Binary && dataflow_is_arithmetic(right_op) {
+            right_id
+        } else {
+            std.u64.MAX
+        }
+        if nested_id == std.u64.MAX { continue }
+        let other_id = if nested_id == left_id { right_id } else { left_id }
+        if nested_id == right_id &&
+            !dataflow_is_inert_integer_leaf(source, ast, model, left_id)
+        { continue }
+        if !dataflow_node_is_integer_expr(source, ast, model, nested_id) ||
+            !dataflow_node_is_integer_expr(source, ast, model, other_id)
+        { continue }
+        let intermediate_type = dataflow_integer_expr_type(ast, model, nested_id)
+        let peer_type = dataflow_integer_expr_type(ast, model, other_id)
+        let temporary_type = if assignment_type != "" { assignment_type.clone() }
+            else if intermediate_type != "" { intermediate_type }
+            else { peer_type.clone() }
+        if temporary_type == "" ||
+            (intermediate_type != "" && intermediate_type != temporary_type) ||
+            (peer_type != "" && peer_type != temporary_type)
+        { continue }
+        let intermediate_name = fresh_name(mut names, .Generated)
+        let intermediate_type_node = ast_add_generated_leaf(mut ast, .Type, temporary_type)
+        let nested_expression = ast_clone_expression(mut ast, nested_id)
+        let intermediate = ast_add_generated(
+            mut ast,
+            .Let,
+            intermediate_name,
+            "",
+            [intermediate_type_node, nested_expression],
+        )
+        let intermediate_ref = ast_add_generated_leaf(
+            mut ast,
+            .Name,
+            intermediate_name,
+        )
+        let other = ast_clone_expression(mut ast, other_id)
+        let outer_left = if nested_id == left_id { intermediate_ref } else { other }
+        let outer_right = if nested_id == right_id { intermediate_ref } else { other }
+        let expression = ast_add_generated(
+            mut ast,
+            .Binary,
+            "",
+            node_op,
+            [outer_left, outer_right],
+        )
+        let block = ast_add_generated(
+            mut ast,
+            .Block,
+            "",
+            "",
+            [intermediate, expression],
+        )
+        ast_replace_node(mut ast, node_id, block)
+        dependency_materializations += 1
+    }
+    let output = generate_validated_source(ast, false)?
+    (output, operand_materializations, dependency_materializations)
+}

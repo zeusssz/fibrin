@@ -1,0 +1,25 @@
+namespace fibrin
+
+priv struct TransformContext {
+    priv seed: u64
+    priv preserve: Vec<str>
+    priv config: TransformConfig
+    priv string_key: Vec<u8>
+    priv names: NameAllocator
+    priv function_plans: Vec<FunctionTransformPlan>
+    priv protected_vm_functions: Vec<str>
+    priv revision: CoreContext
+    priv analysis: Option<ProgramAnalysis>
+}
+
+priv fn transform_context_copy_strings(values: [str]) -> Vec<str> {
+    let copied: Vec<str> = []
+    for value in values { copied.push(value.clone()) }
+    copied
+}
+
+priv fn transform_context_copy_bytes(values: [u8]) -> Vec<u8> {
+    let copied: Vec<u8> = []
+    for value in values { copied.push(value) }
+    copied
+}

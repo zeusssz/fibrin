@@ -1,0 +1,1202 @@
+namespace fibrin
+
+priv fn vm_integer_type(name: str) -> bool {
+    name == "u64" || name == "i64"
+}
+
+priv fn vm_scalar_type(name: str) -> bool {
+    name == "bool" || name == "u8" || name == "u16" || name == "u32" ||
+        name == "u64" || name == "i8" || name == "i16" || name == "i32" || name == "i64"
+}
+
+priv fn vm_integer_width_bits(name: str) -> u64 {
+    if name == "u8" || name == "i8" { 8u64 }
+    else if name == "u16" || name == "i16" { 16u64 }
+    else if name == "u32" || name == "i32" { 32u64 }
+    else if name == "u64" || name == "i64" { 64u64 }
+    else { 0u64 }
+}
+
+priv fn vm_is_signed_integer(name: str) -> bool {
+    name.starts_with("i")
+}
+
+priv fn vm_emit_integer_width_check(mut program: VmProgram, register: u64, type_name: str) {
+    let bits = vm_integer_width_bits(type_name)
+    if bits > 0u64 && bits < 64u64 {
+        let _ = vm_emit(
+            mut program,
+            fibrin.modules.vm.vm_opcode_check_width(),
+            register,
+            bits,
+            if vm_is_signed_integer(type_name) { 1u64 } else { 0u64 },
+        )
+    }
+}
+
+priv fn vm_tuple_scalar_type(type_name: str, wanted: u64) -> str {
+    if !type_name.starts_with("(") || !type_name.ends_with(")") { return "" }
+    let inner = type_name[1u64..type_name.len - 1u64]
+    let start: u64 = 0u64
+    let index: u64 = 0u64
+    for cursor in 0u64..inner.len + 1u64 {
+        if cursor != inner.len && inner.byte(cursor) != ',' { continue }
+        let item = inner[start..cursor].trim()
+        if !vm_scalar_type(item) { return "" }
+        if index == wanted { return item.clone() }
+        index += 1u64
+        start = cursor + 1u64
+    }
+    ""
+}
+
+priv fn vm_tuple_scalar_width(type_name: str) -> u64 {
+    if !type_name.starts_with("(") || !type_name.ends_with(")") { return 0u64 }
+    let inner = type_name[1u64..type_name.len - 1u64]
+    if inner.trim() == "" { return 0u64 }
+    let start: u64 = 0u64
+    let count: u64 = 0u64
+    for cursor in 0u64..inner.len + 1u64 {
+        if cursor != inner.len && inner.byte(cursor) != ',' { continue }
+        if !vm_scalar_type(inner[start..cursor].trim()) { return 0u64 }
+        count += 1u64
+        start = cursor + 1u64
+    }
+    count
+}
+
+priv fn vm_array_scalar_type(type_name: str) -> str {
+    if !type_name.starts_with("[") || !type_name.ends_with("]") { return "" }
+    let inner = type_name[1u64..type_name.len - 1u64]
+    let split_at = for index in 0u64..inner.len {
+        if inner.byte(index) == ';' { break index }
+    } else { std.u64.MAX }
+    if split_at == std.u64.MAX { return "" }
+    let element = inner[0u64..split_at].trim()
+    if vm_scalar_type(element) { element.clone() } else { "" }
+}
+
+priv fn vm_array_scalar_width(type_name: str) -> u64 {
+    if vm_array_scalar_type(type_name) == "" { return 0u64 }
+    let inner = type_name[1u64..type_name.len - 1u64]
+    let split_at = for index in 0u64..inner.len {
+        if inner.byte(index) == ';' { break index }
+    } else { return 0u64 }
+    let count_text = inner[split_at + 1u64..].trim()
+    let parsed = try { std.num.parse_u64(count_text)? } catch {
+        std.Malformed { .. } => return 0u64
+        std.Overflow { .. } => return 0u64
+    }
+    parsed
+}
+
+priv fn vm_struct_parameter_width(ast: Ast, function: u64, type_name: str) -> u64 {
+    let module_name = ast_namespace_at(ast, ast.nodes[function].span.lo)
+    let found: u64 = 0u64
+    let matched: bool = false
+    for declaration in 0..ast.nodes.len() {
+        let structure = ast.nodes[declaration]
+        if !(structure.kind is .Struct) || structure.name != type_name ||
+            ast_namespace_at(ast, structure.span.lo) != module_name
+        { continue }
+        if matched { return 0u64 }
+        matched = true
+        for member_id in structure.children {
+            let member = ast.nodes[member_id]
+            if !(member.kind is .Field) { continue }
+            let field_type = vm_declaration_type(ast, member_id)
+            if !vm_scalar_type(field_type) { return 0u64 }
+            found += 1u64
+        }
+    }
+    if matched { found } else { 0u64 }
+}
+
+priv fn vm_unit_enum_declaration(ast: Ast, function: u64, type_name: str) -> u64 {
+    if type_name == "" { return std.u64.MAX }
+    let module_name = ast_namespace_at(ast, ast.nodes[function].span.lo)
+    let found = std.u64.MAX
+    for declaration in 0..ast.nodes.len() {
+        let candidate = ast.nodes[declaration]
+        if !(candidate.kind is .Enum) || candidate.name != type_name ||
+            ast_namespace_at(ast, candidate.span.lo) != module_name
+        { continue }
+        if found != std.u64.MAX { return std.u64.MAX }
+        let variants: u64 = 0u64
+        for member_id in candidate.children {
+            let member = ast.nodes[member_id]
+            if !(member.kind is .Variant) { continue }
+            // This VM representation deliberately covers unit variants only.
+            // Payload enums stay source-level until their tagged payload layout
+            // is lowered explicitly.
+            if ast.source[member.name_span.hi..member.span.hi].trim() != "" {
+                return std.u64.MAX
+            }
+            variants += 1u64
+        }
+        if variants == 0u64 { return std.u64.MAX }
+        found = declaration
+    }
+    found
+}
+
+priv fn vm_unit_enum_variant_tag(
+    ast: Ast,
+    model: SemanticModel,
+    function: u64,
+    variant_symbol: u64,
+) -> u64 {
+    if variant_symbol == std.u64.MAX || variant_symbol >= model.symbols.len() ||
+        !(model.symbols[variant_symbol].kind is .Variant)
+    { return std.u64.MAX }
+    let variant_id = model.symbols[variant_symbol].declaration
+    if variant_id >= ast.nodes.len() { return std.u64.MAX }
+    let enum_id = ast.nodes[variant_id].parent
+    if enum_id == std.u64.MAX || enum_id >= ast.nodes.len() ||
+        !(ast.nodes[enum_id].kind is .Enum) ||
+        ast_namespace_at(ast, ast.nodes[enum_id].span.lo) != ast_namespace_at(ast, ast.nodes[function].span.lo)
+    { return std.u64.MAX }
+    let tag: u64 = 0u64
+    for member_id in ast.nodes[enum_id].children {
+        let member = ast.nodes[member_id]
+        if !(member.kind is .Variant) { continue }
+        if ast.source[member.name_span.hi..member.span.hi].trim() != "" {
+            return std.u64.MAX
+        }
+        if member_id == variant_id { return tag }
+        tag += 1u64
+    }
+    std.u64.MAX
+}
+
+priv fn vm_variant_symbol_for_node(model: SemanticModel, node_id: u64) -> u64 {
+    for reference in model.references {
+        if reference.node == node_id && reference.symbol < model.symbols.len() &&
+            model.symbols[reference.symbol].kind is .Variant
+        { return reference.symbol }
+    }
+    std.u64.MAX
+}
+
+priv fn vm_is_unit_enum_variant_member(
+    ast: Ast,
+    model: SemanticModel,
+    function: u64,
+    node_id: u64,
+) -> bool {
+    let symbol = vm_variant_symbol_for_node(model, node_id)
+    vm_unit_enum_variant_tag(ast, model, function, symbol) != std.u64.MAX
+}
+
+priv fn vm_match_is_unit_enum(ast: Ast, model: SemanticModel, node_id: u64) -> bool {
+    if node_id >= ast.nodes.len() || !(ast.nodes[node_id].kind is .Match) ||
+        ast.nodes[node_id].children.len() < 2u64
+    { return false }
+    let function = ast_enclosing_function(ast, node_id)
+    if function == std.u64.MAX { return false }
+    let scrutinee_type = vm_inferred_expression_type(
+        ast, model, ast.nodes[node_id].children[0],
+    )
+    let enum_id = vm_unit_enum_declaration(ast, function, scrutinee_type)
+    if enum_id == std.u64.MAX { return false }
+    let variant_count: u64 = 0u64
+    for member_id in ast.nodes[enum_id].children {
+        if ast.nodes[member_id].kind is .Variant { variant_count += 1u64 }
+    }
+    let seen = Vec.filled<bool>(variant_count, false)
+    let has_wildcard: bool = false
+    for arm_index in 1u64..ast.nodes[node_id].children.len() {
+        let arm_id = ast.nodes[node_id].children[arm_index]
+        let arm = ast.nodes[arm_id]
+        if !(arm.kind is .MatchArm) || arm.children.len() != 2u64 { return false }
+        let pattern_id = arm.children[0]
+        let pattern = ast.nodes[pattern_id]
+        let pattern_text = ast.source[pattern.span.lo..pattern.span.hi].trim()
+        if pattern_text == "_" {
+            if arm_index + 1u64 != ast.nodes[node_id].children.len() { return false }
+            has_wildcard = true
+            continue
+        }
+        let symbol = vm_variant_symbol_for_node(model, pattern_id)
+        let tag = vm_unit_enum_variant_tag(ast, model, function, symbol)
+        if tag == std.u64.MAX || tag >= seen.len() || seen[tag] { return false }
+        if pattern_text != ".${model.symbols[symbol].name}" { return false }
+        seen[tag] = true
+    }
+    if has_wildcard { return true }
+    for tag in 0..seen.len() {
+        if !seen[tag] { return false }
+    }
+    true
+}
+
+priv fn vm_parameter_width(ast: Ast, function: u64, declaration: u64) -> u64 {
+    let type_name = vm_declaration_type(ast, declaration)
+    if vm_scalar_type(type_name) ||
+        vm_unit_enum_declaration(ast, function, type_name) != std.u64.MAX
+    { return 1u64 }
+    let tuple_width = vm_tuple_scalar_width(type_name)
+    if tuple_width > 0u64 { return tuple_width }
+    let array_width = vm_array_scalar_width(type_name)
+    if array_width > 0u64 { return array_width }
+    vm_struct_parameter_width(ast, function, type_name)
+}
+
+priv fn vm_decimal_index(value: str) -> u64 {
+    let parsed = try { std.num.parse_u64(value)? } catch {
+        std.Malformed { .. } => return std.u64.MAX
+        std.Overflow { .. } => return std.u64.MAX
+    }
+    parsed
+}
+
+// Array parameters are flattened into scalar registers, so their indices must
+// be compile-time constants. Accept folded integer expressions (including
+// parenthesized arithmetic) rather than only a bare numeric token. This covers
+// idiomatic source such as values[(0xf - 0xf)] without permitting dynamic
+// indexing to select the wrong flattened slot.
+priv fn vm_static_index_value(ast: Ast, node_id: u64, depth: u64) -> Option<u64> {
+    if node_id >= ast.nodes.len() || depth > ast.nodes.len() { return .None }
+    let node = ast.nodes[node_id]
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return .None }
+        let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+        if parsed is .None { return .None }
+        let (value, suffix) = parsed.unwrap_or((0u64, ""))
+        if suffix != "" && suffix != "u64" { return .None }
+        return .Some(value)
+    }
+    if node.kind is .Tuple && node.children.len() == 1u64 {
+        return vm_static_index_value(ast, node.children[0], depth + 1u64)
+    }
+    if !(node.kind is .Binary) || node.children.len() != 2u64 { return .None }
+    let left_option = vm_static_index_value(ast, node.children[0], depth + 1u64)
+    let right_option = vm_static_index_value(ast, node.children[1], depth + 1u64)
+    if left_option is .None || right_option is .None { return .None }
+    let left = left_option.unwrap_or(0u64)
+    let right = right_option.unwrap_or(0u64)
+    if node.op == "+" {
+        if left > std.u64.MAX - right { return .None }
+        return .Some(left + right)
+    }
+    if node.op == "-" {
+        if left < right { return .None }
+        return .Some(left - right)
+    }
+    if node.op == "*" {
+        if right != 0u64 && left > std.u64.MAX / right { return .None }
+        return .Some(left * right)
+    }
+    if node.op == "/" {
+        if right == 0u64 { return .None }
+        return .Some(left / right)
+    }
+    if node.op == "%" {
+        if right == 0u64 { return .None }
+        return .Some(left % right)
+    }
+    if node.op == "^" { return .Some(left ^ right) }
+    if node.op == "&" { return .Some(left & right) }
+    if node.op == "|" { return .Some(left | right) }
+    if node.op == "<<" {
+        if right >= 64u64 || (right > 0u64 && left > (std.u64.MAX >> right)) { return .None }
+        return .Some(left << right)
+    }
+    if node.op == ">>" {
+        if right >= 64u64 { return .None }
+        return .Some(left >> right)
+    }
+    .None
+}
+
+priv fn vm_struct_field_index(ast: Ast, function: u64, type_name: str, field_name: str) -> u64 {
+    let module_name = ast_namespace_at(ast, ast.nodes[function].span.lo)
+    let result = std.u64.MAX
+    let found_structure: bool = false
+    for declaration in 0..ast.nodes.len() {
+        let structure = ast.nodes[declaration]
+        if !(structure.kind is .Struct) || structure.name != type_name ||
+            ast_namespace_at(ast, structure.span.lo) != module_name
+        { continue }
+        if found_structure { return std.u64.MAX }
+        found_structure = true
+        let field_index: u64 = 0u64
+        for member_id in structure.children {
+            let member = ast.nodes[member_id]
+            if !(member.kind is .Field) { continue }
+            if member.name == field_name {
+                if vm_scalar_type(vm_declaration_type(ast, member_id)) { result = field_index }
+                else { return std.u64.MAX }
+                break
+            }
+            field_index += 1u64
+        }
+    }
+    result
+}
+
+priv fn vm_aggregate_access_offset(
+    ast: Ast,
+    function: u64,
+    type_name: str,
+    access_node: u64,
+) -> u64 {
+    let access = ast.nodes[access_node]
+    if access.kind is .Member {
+        let tuple_width = vm_tuple_scalar_width(type_name)
+        if tuple_width > 0u64 {
+            let offset = vm_decimal_index(access.name)
+            return if offset < tuple_width { offset } else { std.u64.MAX }
+        }
+        return vm_struct_field_index(ast, function, type_name, access.name)
+    }
+    if access.kind is .Index && access.children.len() == 2u64 {
+        let array_width = vm_array_scalar_width(type_name)
+        if array_width == 0u64 { return std.u64.MAX }
+        let index_value = vm_static_index_value(ast, access.children[1], 0u64)
+        if index_value is .None { return std.u64.MAX }
+        let value = index_value.unwrap_or(std.u64.MAX)
+        if value >= array_width { return std.u64.MAX }
+        return value
+    }
+    std.u64.MAX
+}
+
+priv fn vm_aggregate_access_type(
+    ast: Ast,
+    function: u64,
+    type_name: str,
+    access_node: u64,
+) -> str {
+    let access = ast.nodes[access_node]
+    if access.kind is .Member {
+        let tuple_width = vm_tuple_scalar_width(type_name)
+        if tuple_width > 0u64 {
+            let offset = vm_decimal_index(access.name)
+            if offset >= tuple_width { return "" }
+            return vm_tuple_scalar_type(type_name, offset)
+        }
+        let module_name = ast_namespace_at(ast, ast.nodes[function].span.lo)
+        for declaration in 0..ast.nodes.len() {
+            let structure = ast.nodes[declaration]
+            if !(structure.kind is .Struct) || structure.name != type_name ||
+                ast_namespace_at(ast, structure.span.lo) != module_name
+            { continue }
+            for member_id in structure.children {
+                let member = ast.nodes[member_id]
+                if member.kind is .Field && member.name == access.name {
+                    let field_type = vm_declaration_type(ast, member_id)
+                    return if vm_scalar_type(field_type) { field_type } else { "" }
+                }
+            }
+        }
+        return ""
+    }
+    if access.kind is .Index {
+        let element_type = vm_array_scalar_type(type_name)
+        if element_type == "" || access.children.len() != 2u64 { return "" }
+        let index = vm_static_index_value(ast, access.children[1], 0u64)
+        if index is .None || index.unwrap_or(std.u64.MAX) >= vm_array_scalar_width(type_name) {
+            return ""
+        }
+        return element_type
+    }
+    ""
+}
+
+priv fn vm_aggregate_access_register(
+    ast: Ast,
+    model: SemanticModel,
+    program: VmProgram,
+    function: u64,
+    access_node: u64,
+) -> u64 {
+    let access = ast.nodes[access_node]
+    if access.children.len() == 0u64 { return std.u64.MAX }
+    let base_node = ast.nodes[access.children[0]]
+    if !(base_node.kind is .Name) { return std.u64.MAX }
+    let symbol = vm_symbol_for_node(model, access.children[0])
+    if symbol == std.u64.MAX || symbol >= model.symbols.len() ||
+        !(model.symbols[symbol].kind is .Parameter) ||
+        symbol >= program.symbol_registers.len()
+    { return std.u64.MAX }
+    let base_register = program.symbol_registers[symbol]
+    if base_register == std.u64.MAX { return std.u64.MAX }
+    let type_name = vm_declaration_type(ast, model.symbols[symbol].declaration)
+    let offset = vm_aggregate_access_offset(ast, function, type_name, access_node)
+    let width = vm_parameter_width(ast, function, model.symbols[symbol].declaration)
+    if offset == std.u64.MAX || offset >= width { return std.u64.MAX }
+    base_register + offset
+}
+
+priv fn vm_aggregate_access_is_valid(
+    ast: Ast,
+    model: SemanticModel,
+    function: u64,
+    access_node: u64,
+) -> bool {
+    let access = ast.nodes[access_node]
+    if access.children.len() == 0u64 { return false }
+    let base = ast.nodes[access.children[0]]
+    if !(base.kind is .Name) { return false }
+    let symbol = vm_symbol_for_node(model, access.children[0])
+    if symbol == std.u64.MAX || symbol >= model.symbols.len() ||
+        !(model.symbols[symbol].kind is .Parameter)
+    { return false }
+    let declaration = model.symbols[symbol].declaration
+    let type_name = vm_declaration_type(ast, declaration)
+    let width = vm_parameter_width(ast, function, declaration)
+    let offset = vm_aggregate_access_offset(ast, function, type_name, access_node)
+    width > 0u64 && offset != std.u64.MAX && offset < width
+}
+
+priv fn vm_aggregate_call_parameter_type(
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+) -> str {
+    let parent_id = ast.nodes[node_id].parent
+    if parent_id == std.u64.MAX || parent_id >= ast.nodes.len() { return "" }
+    let call = ast.nodes[parent_id]
+    if !(call.kind is .Call) || call.children.len() < 2u64 { return "" }
+    let argument_index = for index in 1u64..call.children.len() {
+        if call.children[index] == node_id { break index - 1u64 }
+    } else { return "" }
+    let callee = ast.nodes[call.children[0]]
+    if !(callee.kind is .Name) { return "" }
+    let symbol = vm_symbol_for_node(model, call.children[0])
+    if symbol == std.u64.MAX || symbol >= model.symbols.len() ||
+        !(model.symbols[symbol].kind is .Function)
+    { return "" }
+    let target = model.symbols[symbol].declaration
+    let parameter_index: u64 = 0u64
+    for child in ast.nodes[target].children {
+        if !(ast.nodes[child].kind is .Parameter) { continue }
+        if parameter_index == argument_index { return vm_declaration_type(ast, child) }
+        parameter_index += 1u64
+    }
+    ""
+}
+
+priv fn vm_aggregate_literal_argument_is_valid(
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+) -> bool {
+    let node = ast.nodes[node_id]
+    let parameter_type = vm_aggregate_call_parameter_type(ast, model, node_id)
+    if node.kind is .Tuple {
+        let width = vm_tuple_scalar_width(parameter_type)
+        return width > 1u64 && node.children.len() == width
+    }
+    if node.kind is .List {
+        let width = vm_array_scalar_width(parameter_type)
+        return width > 0u64 && node.children.len() == width
+    }
+    false
+}
+
+priv fn vm_aggregate_parameter_reference_is_accessed(
+    ast: Ast,
+    model: SemanticModel,
+    function: u64,
+    node_id: u64,
+) -> bool {
+    let parent_id = ast.nodes[node_id].parent
+    if parent_id == std.u64.MAX || parent_id >= ast.nodes.len() { return false }
+    let parent = ast.nodes[parent_id]
+    if parent.children.len() == 0u64 || parent.children[0] != node_id { return false }
+    if !(parent.kind is .Member) && !(parent.kind is .Index) { return false }
+    let symbol = vm_symbol_for_node(model, node_id)
+    if symbol == std.u64.MAX || symbol >= model.symbols.len() { return false }
+    let type_name = vm_declaration_type(ast, model.symbols[symbol].declaration)
+    vm_aggregate_access_offset(ast, function, type_name, parent_id) != std.u64.MAX
+}
+
+priv fn vm_resolve_type_alias(
+    ast: Ast,
+    at: u64,
+    type_name: str,
+    depth: u64,
+) -> str {
+    if type_name == "" { return "${type_name}" }
+
+    let r#namespace = ast_namespace_at(ast, at)
+    let current: str = "${type_name}"
+
+    for _ in depth..17u64 {
+        if vm_scalar_type(current) {
+            return current
+        }
+
+        let alias_id = std.u64.MAX
+        for child in ast.nodes[ast.root].children {
+            let candidate = ast.nodes[child]
+            if !(candidate.kind is .TypeAlias) || candidate.name != current ||
+                ast_namespace_at(ast, candidate.span.lo) != r#namespace
+            { continue }
+
+            if alias_id != std.u64.MAX { return current }
+            alias_id = child
+        }
+
+        if alias_id == std.u64.MAX { return current }
+
+        let target: str = for child in ast.nodes[alias_id].children {
+            if ast.nodes[child].kind is .Type {
+                // Refined aliases preserve their source-level contract, but
+                // their VM storage type is the scalar base before `where`.
+                // Return only stable literals or an owned alias declaration;
+                // never return a trimmed view into this local expression.
+                let target_name = ast.nodes[child].name
+                if target_name == "u8" || target_name.starts_with("u8 where") { break "u8" }
+                if target_name == "u16" || target_name.starts_with("u16 where") { break "u16" }
+                if target_name == "u32" || target_name.starts_with("u32 where") { break "u32" }
+                if target_name == "u64" || target_name.starts_with("u64 where") { break "u64" }
+                if target_name == "i8" || target_name.starts_with("i8 where") { break "i8" }
+                if target_name == "i16" || target_name.starts_with("i16 where") { break "i16" }
+                if target_name == "i32" || target_name.starts_with("i32 where") { break "i32" }
+                if target_name == "i64" || target_name.starts_with("i64 where") { break "i64" }
+                if target_name == "bool" || target_name.starts_with("bool where") { break "bool" }
+                let alias_target = for candidate_id in ast.nodes[ast.root].children {
+                    let candidate = ast.nodes[candidate_id]
+                    if candidate.kind is .TypeAlias &&
+                        ast_namespace_at(ast, candidate.span.lo) == r#namespace &&
+                        (target_name == candidate.name ||
+                            target_name.starts_with("${candidate.name} where"))
+                    {
+                        break candidate.name.clone()
+                    }
+                } else { "" }
+                break alias_target
+            }
+        } else { "" }
+
+        if target == "" || target == current {
+            return current
+        }
+
+        current = target
+    }
+
+    current
+}
+
+priv fn vm_declaration_type(ast: Ast, declaration: u64) -> str {
+    for child in ast.nodes[declaration].children {
+        let node = ast.nodes[child]
+        if node.kind is .Type {
+            return vm_resolve_type_alias(ast, ast.nodes[declaration].span.lo, node.name.trim(), 0u64)
+        }
+    }
+    ""
+}
+
+priv fn vm_inferred_declaration_type(
+    ast: Ast,
+    model: SemanticModel,
+    declaration: u64,
+) -> str {
+    let inferred = semantic_inferred_declaration_type(ast, model, declaration)
+    vm_resolve_type_alias(ast, ast.nodes[declaration].span.lo, inferred, 0u64)
+}
+
+priv fn vm_inferred_expression_type(
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+) -> str {
+    let inferred = semantic_inferred_expression_type(ast, model, node_id)
+    if inferred != "" {
+        return vm_resolve_type_alias(ast, ast.nodes[node_id].span.lo, inferred, 0u64)
+    }
+    let node = ast.nodes[node_id]
+    if (node.kind is .Member || node.kind is .Index) && node.children.len() > 0u64 {
+        let base_type = vm_inferred_expression_type(ast, model, node.children[0])
+        let function = ast_enclosing_function(ast, node_id)
+        if function != std.u64.MAX {
+            let access_type = vm_aggregate_access_type(ast, function, base_type, node_id)
+            if access_type != "" {
+                return vm_resolve_type_alias(ast, node.span.lo, access_type, 0u64)
+            }
+        }
+    }
+    ""
+}
+
+priv fn vm_function_body(ast: Ast, function: u64) -> u64 {
+    for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Block { return child }
+    }
+    std.u64.MAX
+}
+
+priv fn vm_return_type(ast: Ast, function: u64, body: u64) -> str {
+    let name_end = ast.nodes[function].name_span.hi
+    let body_start = ast.nodes[body].span.lo
+    let params_open = for i in 0..ast.tokens.len() {
+        let token = ast.tokens[i]
+        if token.lo >= name_end && token.hi < body_start &&
+            token_text(ast.source, token) == "("
+        { break i }
+    } else { std.u64.MAX }
+    if params_open == std.u64.MAX || params_open >= ast.pairs.len() { return "" }
+    let params_close = ast.pairs[params_open]
+    if params_close == std.u64.MAX || params_close >= ast.tokens.len() { return "" }
+    for i in params_close + 1u64..ast.tokens.len() {
+        let token = ast.tokens[i]
+        if token.lo >= body_start { break }
+        if is_punct(ast.source, token, "->") && i + 1u64 < ast.tokens.len() {
+            return vm_resolve_type_alias(
+                ast,
+                ast.nodes[function].span.lo,
+                "${token_text(ast.source, ast.tokens[i + 1u64])}",
+                0u64,
+            )
+        }
+    }
+    ""
+}
+
+priv fn vm_is_supported_node(kind: AstKind) -> bool {
+    kind is .Function || kind is .Block || kind is .Let || kind is .Name ||
+        kind is .Number || kind is .Boolean || kind is .Binary ||
+        kind is .Unary || kind is .Tuple || kind is .List || kind is .Member ||
+        kind is .Index || kind is .If || kind is .Match || kind is .MatchArm || kind is .While || kind is .For || kind is .Loop || kind is .Pattern || kind is .Return ||
+        kind is .Break || kind is .Continue || kind is .Type || kind is .Parameter || kind is .Call
+}
+
+priv fn vm_binary_supported(op: str) -> bool {
+    op == "=" || op == "+" || op == "-" || op == "*" || op == "/" ||
+        op == "%" || op == "==" ||
+        op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" ||
+        op == "&&" || op == "||" || op == "^" || op == "&" || op == "|" || op == "<<" || op == ">>"
+}
+
+priv fn vm_constant_initializer(ast: Ast, declaration: u64) -> u64 {
+    if declaration >= ast.nodes.len() { return std.u64.MAX }
+    for child in ast.nodes[declaration].children {
+        if !(ast.nodes[child].kind is .Type) &&
+            !(ast.nodes[child].kind is .Attribute)
+        { return child }
+    }
+    std.u64.MAX
+}
+
+// Constant initializers can refer to other constants. Prefer the semantic
+// reference edge, but retain a namespace-aware fallback for declarations
+// whose initializer nodes were introduced by the AST constant parser.
+// Ambiguous same-namespace constants are deliberately not folded.
+priv fn vm_constant_symbol_for_node(ast: Ast, model: SemanticModel, node_id: u64) -> u64 {
+    if node_id >= ast.nodes.len() || !(ast.nodes[node_id].kind is .Name) {
+        return std.u64.MAX
+    }
+    let referenced = vm_symbol_for_node(model, node_id)
+    if referenced != std.u64.MAX {
+        if referenced < model.symbols.len() &&
+            model.symbols[referenced].kind is .Constant
+        { return referenced }
+        return std.u64.MAX
+    }
+    let node = ast.nodes[node_id]
+    let r#namespace = ast_namespace_at(ast, node.span.lo)
+    let found = std.u64.MAX
+    for i in 0..model.symbols.len() {
+        let symbol = model.symbols[i]
+        if !(symbol.kind is .Constant) || symbol.name != node.name ||
+            ast_namespace_at(ast, symbol.span.lo) != r#namespace
+        { continue }
+        if found != std.u64.MAX { return std.u64.MAX }
+        found = i
+    }
+    found
+}
+
+priv fn vm_constant_u64_value(
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+    depth: u64,
+) -> Option<u64> {
+    // Bound cyclic constant references by the source AST size rather than an
+    // arbitrary nesting threshold. Any acyclic constant-expression chain is
+    // finite and can be traversed regardless of its depth.
+    if node_id >= ast.nodes.len() || depth > ast.nodes.len() { return .None }
+    let node = ast.nodes[node_id]
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return .None }
+        let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+        if parsed is .None { return .None }
+        let (value, suffix) = parsed.unwrap_or((0u64, ""))
+        if suffix != "" && suffix != "u64" { return .None }
+        return .Some(value)
+    }
+    if node.kind is .Tuple && node.children.len() == 1u64 {
+        return vm_constant_u64_value(ast, model, node.children[0], depth + 1u64)
+    }
+    if node.kind is .Name {
+        let symbol = vm_constant_symbol_for_node(ast, model, node_id)
+        if symbol == std.u64.MAX || symbol >= model.symbols.len() { return .None }
+        let declaration = model.symbols[symbol].declaration
+        if vm_declaration_type(ast, declaration) != "u64" { return .None }
+        let initializer = vm_constant_initializer(ast, declaration)
+        if initializer == std.u64.MAX { return .None }
+        return vm_constant_u64_value(ast, model, initializer, depth + 1u64)
+    }
+    if node.kind is .Binary && node.children.len() == 2u64 {
+        let left_opt = vm_constant_u64_value(ast, model, node.children[0], depth + 1u64)
+        let right_opt = vm_constant_u64_value(ast, model, node.children[1], depth + 1u64)
+        if left_opt is .None || right_opt is .None { return .None }
+        let left = left_opt.unwrap_or(0u64)
+        let right = right_opt.unwrap_or(0u64)
+        if node.op == "+" {
+            if left > std.u64.MAX - right { return .None }
+            return .Some(left + right)
+        }
+        if node.op == "-" {
+            if left < right { return .None }
+            return .Some(left - right)
+        }
+        if node.op == "*" {
+            if right != 0u64 && left > std.u64.MAX / right { return .None }
+            return .Some(left * right)
+        }
+        if node.op == "/" {
+            if right == 0u64 { return .None }
+            return .Some(left / right)
+        }
+        if node.op == "%" {
+            if right == 0u64 { return .None }
+            return .Some(left % right)
+        }
+        if node.op == "^" { return .Some(left ^ right) }
+        if node.op == "&" { return .Some(left & right) }
+        if node.op == "|" { return .Some(left | right) }
+        if node.op == "<<" {
+            if right >= 64u64 { return .None }
+            return .Some(left << right)
+        }
+        if node.op == ">>" {
+            if right >= 64u64 { return .None }
+            return .Some(left >> right)
+        }
+    }
+    .None
+}
+
+priv fn vm_constant_i64_bits_value(
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+    depth: u64,
+) -> Option<u64> {
+    if node_id >= ast.nodes.len() || depth > ast.nodes.len() { return .None }
+    let node = ast.nodes[node_id]
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return .None }
+        let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+        if parsed is .None { return .None }
+        let (value, suffix) = parsed.unwrap_or((0u64, ""))
+        if suffix != "" && suffix != "i64" { return .None }
+        if value > 9223372036854775807u64 { return .None }
+        return .Some(value)
+    }
+    if node.kind is .Tuple && node.children.len() == 1u64 {
+        return vm_constant_i64_bits_value(ast, model, node.children[0], depth + 1u64)
+    }
+    if node.kind is .Unary && node.op == "-" && node.children.len() == 1u64 {
+        let child_id = node.children[0]
+        let child = ast.nodes[child_id]
+        if child.kind is .Number {
+            let token_at = ast_token_index(ast, child.span)
+            if token_at is .None { return .None }
+            let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+            if parsed is .None { return .None }
+            let (magnitude, suffix) = parsed.unwrap_or((0u64, ""))
+            if suffix != "" && suffix != "i64" { return .None }
+            if magnitude > 9223372036854775808u64 { return .None }
+            if magnitude == 0u64 { return .Some(0u64) }
+            return .Some(std.u64.MAX - magnitude + 1u64)
+        }
+        let inner = vm_constant_i64_bits_value(ast, model, child_id, depth + 1u64)
+        if inner is .None { return .None }
+        let signed = inner.unwrap_or(0u64).to_i64()
+        if signed == -9223372036854775808i64 { return .None }
+        return .Some((-signed).to_u64())
+    }
+    if node.kind is .Binary && node.children.len() == 2u64 {
+        let left_opt = vm_constant_i64_bits_value(ast, model, node.children[0], depth + 1u64)
+        let right_opt = vm_constant_i64_bits_value(ast, model, node.children[1], depth + 1u64)
+        if left_opt is .None || right_opt is .None { return .None }
+        let left = left_opt.unwrap_or(0u64).to_i64()
+        let right = right_opt.unwrap_or(0u64).to_i64()
+        // The source-literal encoder constructs nonnegative factor/sum trees.
+        // Restrict folding to operations whose signed range is explicit here.
+        if node.op == "+" {
+            if left < 0i64 || right < 0i64 || left > 9223372036854775807i64 - right {
+                return .None
+            }
+            return .Some((left + right).to_u64())
+        }
+        if node.op == "-" {
+            if left < right { return .None }
+            return .Some((left - right).to_u64())
+        }
+        if node.op == "*" {
+            if left < 0i64 || right < 0i64 ||
+                (right != 0i64 && left > 9223372036854775807i64 / right)
+            { return .None }
+            return .Some((left * right).to_u64())
+        }
+        if node.op == "/" {
+            if right == 0i64 { return .None }
+            return .Some((left / right).to_u64())
+        }
+        if node.op == "%" {
+            if right == 0i64 { return .None }
+            return .Some((left % right).to_u64())
+        }
+        if node.op == "^" { return .Some((left ^ right).to_u64()) }
+        if node.op == "&" { return .Some((left & right).to_u64()) }
+        if node.op == "|" { return .Some((left | right).to_u64()) }
+    }
+    if node.kind is .Name {
+        let symbol = vm_constant_symbol_for_node(ast, model, node_id)
+        if symbol == std.u64.MAX || symbol >= model.symbols.len() { return .None }
+        let declaration = model.symbols[symbol].declaration
+        if vm_declaration_type(ast, declaration) != "i64" { return .None }
+        let initializer = vm_constant_initializer(ast, declaration)
+        if initializer == std.u64.MAX { return .None }
+        return vm_constant_i64_bits_value(ast, model, initializer, depth + 1u64)
+    }
+    .None
+}
+
+priv fn vm_u64_expression(
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+) -> bool {
+    let node = ast.nodes[node_id]
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return false }
+        let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+        if parsed is .None { return false }
+        let (_, suffix) = parsed.unwrap_or((0u64, ""))
+        return suffix == "" || suffix == "u64"
+    }
+    if node.kind is .Name {
+        let constant_symbol = vm_constant_symbol_for_node(ast, model, node_id)
+        if constant_symbol != std.u64.MAX {
+            return vm_constant_u64_value(ast, model, node_id, 0u64) is .Some(_)
+        }
+        let symbol = vm_symbol_for_node(model, node_id)
+        if symbol == std.u64.MAX || symbol >= model.symbols.len() { return false }
+        let declaration = model.symbols[symbol].declaration
+        if ast.nodes[declaration].kind is .Pattern {
+            return vm_for_pattern_is_u64(ast, model, declaration)
+        }
+        return vm_inferred_declaration_type(ast, model, declaration) == "u64"
+    }
+    if node.kind is .Tuple && node.children.len() == 1u64 {
+        return vm_u64_expression(ast, model, node.children[0])
+    }
+    if node.kind is .Binary && node.children.len() == 2u64 &&
+        (node.op == "+" || node.op == "-" || node.op == "*" ||
+            node.op == "/" || node.op == "%" || node.op == "^" ||
+            node.op == "&" || node.op == "|" || node.op == "<<" || node.op == ">>")
+    {
+        return vm_u64_expression(ast, model, node.children[0]) &&
+            vm_u64_expression(ast, model, node.children[1])
+    }
+    false
+}
+
+priv fn vm_integer_expression_matches_type(
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+    type_name: str,
+) -> bool {
+    if node_id >= ast.nodes.len() || !vm_integer_type(type_name) { return false }
+    let node = ast.nodes[node_id]
+    if node.kind is .Tuple && node.children.len() == 1u64 {
+        return vm_integer_expression_matches_type(ast, model, node.children[0], type_name)
+    }
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return false }
+        let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+        if parsed is .None { return false }
+        let (_, suffix) = parsed.unwrap_or((0u64, ""))
+        return suffix == "" || suffix == type_name
+    }
+    if node.kind is .Name {
+        let symbol = vm_symbol_for_node(model, node_id)
+        if symbol == std.u64.MAX || symbol >= model.symbols.len() { return false }
+        let declaration = model.symbols[symbol].declaration
+        if model.symbols[symbol].kind is .Constant {
+            if vm_declaration_type(ast, declaration) != type_name { return false }
+            if type_name == "i64" {
+                return vm_constant_i64_bits_value(ast, model, node_id, 0u64) is .Some(_)
+            }
+            if type_name == "u64" {
+                return vm_constant_u64_value(ast, model, node_id, 0u64) is .Some(_)
+            }
+            return false
+        }
+        return vm_inferred_declaration_type(ast, model, declaration) == type_name
+    }
+    if node.kind is .Unary && node.op == "-" && type_name == "i64" &&
+        node.children.len() == 1u64
+    {
+        return vm_integer_expression_matches_type(ast, model, node.children[0], type_name)
+    }
+    if node.kind is .Binary && node.children.len() == 2u64 &&
+        (node.op == "+" || node.op == "-" || node.op == "*" || node.op == "/" ||
+            node.op == "%" || node.op == "^" || node.op == "&" || node.op == "|" ||
+            node.op == "<<" || node.op == ">>")
+    {
+        if vm_inferred_expression_type(ast, model, node_id) != type_name { return false }
+        let left_matches = vm_integer_expression_matches_type(ast, model, node.children[0], type_name)
+        let right_type = vm_inferred_expression_type(ast, model, node.children[1])
+        let right_matches = if (node.op == "<<" || node.op == ">>") && type_name == "i64" {
+            right_type == "u64" && vm_u64_expression(ast, model, node.children[1])
+        } else {
+            vm_integer_expression_matches_type(ast, model, node.children[1], type_name)
+        }
+        return left_matches && right_matches
+    }
+    false
+}
+
+priv fn vm_for_pattern_type(
+    ast: Ast,
+    model: SemanticModel,
+    pattern_id: u64,
+) -> str {
+    if pattern_id >= ast.nodes.len() { return "" }
+    let parent = ast.nodes[pattern_id].parent
+    if parent == std.u64.MAX || parent >= ast.nodes.len() { return "" }
+    let loop_node = ast.nodes[parent]
+    if !(loop_node.kind is .For) || loop_node.children.len() != 3u64 ||
+        loop_node.children[0] != pattern_id
+    { return "" }
+    let range = ast.nodes[loop_node.children[1]]
+    if !(range.kind is .Binary) || range.op != ".." || range.children.len() != 2u64 {
+        return ""
+    }
+    let start = range.children[0]
+    let end = range.children[1]
+    let start_type = vm_inferred_expression_type(ast, model, start)
+    let end_type = vm_inferred_expression_type(ast, model, end)
+    let candidate = if vm_integer_type(start_type) && start_type == end_type {
+        start_type
+    } else if start_type == "" && semantic_unsuffixed_integer_literal(ast, start) &&
+        vm_integer_type(end_type)
+    {
+        end_type
+    } else if end_type == "" && semantic_unsuffixed_integer_literal(ast, end) &&
+        vm_integer_type(start_type)
+    {
+        start_type
+    } else {
+        ""
+    }
+    if candidate == "" ||
+        !vm_integer_expression_matches_type(ast, model, start, candidate) ||
+        !vm_integer_expression_matches_type(ast, model, end, candidate)
+    { return "" }
+    candidate
+}
+
+priv fn vm_for_pattern_is_u64(
+    ast: Ast,
+    model: SemanticModel,
+    pattern_id: u64,
+) -> bool {
+    vm_for_pattern_type(ast, model, pattern_id) == "u64"
+}
+
+priv fn vm_eligibility_reason(ast: Ast, model: SemanticModel, function: u64) -> str {
+    let item = ast.nodes[function]
+    if !(item.kind is .Function) {
+        return "node is not a function"
+    }
+    let body = vm_function_body(ast, function)
+    if body == std.u64.MAX { return "function body is not represented" }
+    // Classify mutable parameters before the shared CFG signature check.
+    // cfg_signature_has_effects intentionally treats `mut` as a reason not
+    // to flatten a function, but the VM needs the more specific reason here:
+    // its wrapper passes scalar copies and cannot write through the exclusive
+    // borrow required by Blood's `mut x: T` parameter mode.
+    for child in item.children {
+        if ast.nodes[child].kind is .Parameter &&
+            ast_parameter_is_mutable(ast, child)
+        {
+            return "mutable parameters require caller-storage write-back and remain native"
+        }
+    }
+    if cfg_signature_has_effects(ast, function, body) {
+        return "effect and failure contracts are not virtualized"
+    }
+    for child in item.children {
+        if ast.nodes[child].kind is .Attribute &&
+            ast.nodes[child].name.contains("overflow") &&
+            ast.nodes[child].name.contains("wrap")
+        {
+            return "wrapping-overflow functions are not virtualized; the current signed VM uses checked arithmetic"
+        }
+    }
+    for child in item.children {
+        let kind = ast.nodes[child].kind
+        if kind is .GenericParameter { return "generic functions are not virtualized" }
+    }
+    let result_type = vm_return_type(ast, function, body)
+    if !vm_scalar_type(result_type) {
+        return "return type must be bool or a supported fixed-width integer"
+    }
+    for child in item.children {
+        let parameter = ast.nodes[child]
+        if !(parameter.kind is .Parameter) { continue }
+        if vm_parameter_width(ast, function, child) == 0u64 {
+            return "parameters must be bool/fixed-width integer scalars or supported scalar tuples, fixed arrays, and structs"
+        }
+    }
+    for node_id in 0..ast.nodes.len() {
+        let node = ast.nodes[node_id]
+        if node.span.lo < item.span.lo || node.span.hi > item.span.hi { continue }
+        if !vm_is_supported_node(node.kind) {
+            return "contains unsupported AST syntax (${ast_kind_name(node.kind)})"
+        }
+        if node.kind is .Let {
+            let local_type = vm_inferred_declaration_type(ast, model, node_id)
+            if !vm_scalar_type(local_type) &&
+                vm_unit_enum_declaration(ast, function, local_type) == std.u64.MAX
+            {
+                return "local type cannot be inferred as bool, u64, i64, or a unit enum"
+            }
+        }
+        if node.kind is .Name {
+            let symbol = vm_symbol_for_node(model, node_id)
+            if symbol != std.u64.MAX && symbol < model.symbols.len() &&
+                model.symbols[symbol].kind is .Parameter
+            {
+                let parameter_type = vm_declaration_type(ast, model.symbols[symbol].declaration)
+                if !vm_scalar_type(parameter_type) &&
+                    vm_unit_enum_declaration(ast, function, parameter_type) == std.u64.MAX &&
+                    !vm_aggregate_parameter_reference_is_accessed(ast, model, function, node_id)
+                {
+                    return "aggregate parameters must use a supported unit enum or be accessed through a static scalar field/index"
+                }
+            }
+        }
+        if node.kind is .Match && !vm_match_is_unit_enum(ast, model, node_id) {
+            return "match virtualization currently requires a fully covered unit enum"
+        }
+        if (node.kind is .Member || node.kind is .Index) &&
+            !(node.kind is .Member &&
+                vm_is_unit_enum_variant_member(ast, model, function, node_id)) &&
+            !vm_aggregate_access_is_valid(ast, model, function, node_id)
+        {
+            return "member/index access is not a unit enum variant or a static scalar aggregate field/index"
+        }
+        if node.kind is .Tuple && node.children.len() != 1u64 {
+            let parent = node.parent
+            if (parent == std.u64.MAX || !(ast.nodes[parent].kind is .Continue)) &&
+                !vm_aggregate_literal_argument_is_valid(ast, model, node_id)
+            {
+                return "tuple values require a supported aggregate parameter or continue-state argument list"
+            }
+        }
+        if node.kind is .List && !vm_aggregate_literal_argument_is_valid(ast, model, node_id) {
+            return "list literals are virtualized only as fixed-size u64 array arguments"
+        }
+        if node.kind is .Binary && !vm_binary_supported(node.op) {
+            let parent = node.parent
+            if node.op != ".." || parent == std.u64.MAX ||
+                !(ast.nodes[parent].kind is .For)
+            {
+                return "contains unsupported binary operator `${node.op}`"
+            }
+        }
+        if node.kind is .Unary && node.op != "!" &&
+            !(node.op == "-" && node.children.len() == 1u64 &&
+                vm_is_signed_integer(vm_inferred_expression_type(ast, model, node.children[0])))
+        {
+            return "only boolean negation and signed-integer negation are virtualized"
+        }
+        if node.kind is .Continue && node.children.len() > 1u64 {
+            return "continue accepts one tuple of next loop-state values"
+        }
+        if node.kind is .If && node.children.len() != 2u64 && node.children.len() != 3u64 {
+            return "conditional must have a condition, then branch, and optional else branch"
+        }
+        if node.kind is .While && node.children.len() != 2u64 {
+            return "malformed while loop"
+        }
+        if node.kind is .Loop {
+            if node.children.len() == 0u64 ||
+                !(ast.nodes[node.children[node.children.len() - 1u64]].kind is .Block)
+            {
+                return "stateful loop requires a body block"
+            }
+            for state_index in 0..node.children.len() - 1u64 {
+                let state = ast.nodes[node.children[state_index]]
+                if !(state.kind is .Let) || state.name == "" || state.name == "_" ||
+                    vm_inferred_declaration_type(ast, model, node.children[state_index]) != "u64"
+                {
+                    return "stateful loop bindings require named u64 initializers"
+                }
+            }
+        }
+        if node.kind is .For {
+            if node.children.len() != 3u64 {
+                return "malformed for loop"
+            }
+            let pattern = ast.nodes[node.children[0]]
+            if !(pattern.kind is .Pattern) || pattern.name == "" || pattern.name == "_" ||
+                pattern.name.contains("(") || pattern.name.contains(",")
+            {
+                return "for loop requires a single identifier binding"
+            }
+            if vm_for_pattern_type(ast, model, node.children[0]) == "" {
+                return "for loop requires a pure exclusive u64 or i64 range with matching endpoint types"
+            }
+        }
+        if node.kind is .Pattern {
+            let parent = node.parent
+            let is_for_binder = parent < ast.nodes.len() &&
+                ast.nodes[parent].kind is .For &&
+                ast.nodes[parent].children.len() > 0u64 &&
+                ast.nodes[parent].children[0] == node_id
+            if is_for_binder && vm_for_pattern_type(ast, model, node_id) == "" {
+                return "pattern binding is only supported for an integer for-range variable"
+            }
+        }
+        if node.kind is .Binary && node.op == ".." {
+            let parent = node.parent
+            if parent == std.u64.MAX || !(ast.nodes[parent].kind is .For) {
+                return "range expression is only supported as a for-loop source"
+            }
+        }
+    }
+    ""
+}
+
+
+
+priv fn vm_parameter_count(ast: Ast, function: u64) -> u64 {
+    let count: u64 = 0u64
+    for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Parameter {
+            count += vm_parameter_width(ast, function, child)
+        }
+    }
+    count
+}
+

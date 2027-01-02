@@ -65,6 +65,7 @@ priv fn preset_defaults(preset: str) -> TransformConfig {
             minify: true,
             opaque_predicates: true,
             name_strategy: .Opaque,
+            anti_debug: true,
         }
     } else {
         TransformConfig { flatten: true, data_flow: true, data_encoding: true }
@@ -276,7 +277,7 @@ pub fn parse_obfuscate_options(args: [str]) -> ObfuscateOptions fails { CliError
         name_character_set,
         minify: (defaults.minify || minify) && !no_minify,
         opaque_predicates: (defaults.opaque_predicates || opaque) && !no_opaque,
-        anti_debug: anti_debug && !no_anti_debug,
+        anti_debug: (defaults.anti_debug || anti_debug) && !no_anti_debug,
     }
     ObfuscateOptions {
         input,

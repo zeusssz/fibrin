@@ -183,9 +183,6 @@ priv fn utf8_scalar(bytes: [u8], at: u64) -> (u32, u64) {
     )
 }
 
-// The transform-time implementation and emitted runtime implementation use
-// the same ChaCha20 block function. Arithmetic wraps exactly as required by
-// RFC 8439; ordinary Blood arithmetic remains checked everywhere else.
 @overflow(wrap)
 priv fn chacha20_quarter_round(mut state: Vec<u32>, a: u64, b: u64, c: u64, d: u64) {
     state[a] = state[a] + state[b]
@@ -250,9 +247,6 @@ priv fn chacha20_xor(input: [u8], key: [u32], nonce: [u32]) -> Vec<u8> {
     output
 }
 
-// Two Murmur3 fmix32 avalanches cross-mix the low and high halves of the
-// 64-bit input. Unlike folding by XOR, this preserves both halves as
-// independent inputs to the two output words. Products stay within u64.
 priv fn chacha_seed_mix(value: u64) -> u64 {
     let mask: u64 = 0xffffffffu64
     let low_part: u64 = value & mask
@@ -487,9 +481,6 @@ priv fn aesgcm_runtime_source(
     output
 }
 
-// Decode a static fragment of an interpolated string using the same escape
-// rules as ordinary Blood string literals. Dollar escaping is applied after
-// escape decoding: `$$` in Blood source becomes one literal `$`.
 priv fn decode_interpolation_static_segment(
     source: str,
     lo: u64,
@@ -530,8 +521,6 @@ priv fn interpolation_child_is_escaped_reference(
 ) -> bool {
     if child.span.lo <= cursor { return false }
 
-    // Braced interpolation can contain any expression node. Walk back over
-    // whitespace and recognize the `$${...}` form before looking for names.
     let at = child.span.lo
     while at > cursor &&
         (source.byte(at - 1u64) == ' ' || source.byte(at - 1u64) == '\t' ||
@@ -550,9 +539,6 @@ priv fn interpolation_child_is_escaped_reference(
         }
         return dollar_count >= 2u64 && dollar_count % 2u64 == 0u64
     }
-
-    // Simple `$name` interpolation has the same pair-escaping rule. An odd
-    // run leaves its final dollar active (`$$$name` => `$` + interpolation).
     if !(child.kind is .Name) || child.span.lo <= cursor { return false }
     let first_dollar = child.span.lo
     let dollar_count: u64 = 0u64
@@ -587,7 +573,6 @@ priv fn interpolation_marker(
             first_dollar -= 1u64
             dollar_count += 1u64
         }
-        // Every pair is literal. Only an odd final dollar starts `${...}`.
         if dollar_count % 2u64 == 0u64 { return .None }
         let close = ast_interpolation_end(source, after_open, content_hi)
         if close is .Some(close_at) { return .Some((marker_lo, close_at + 1u64)) }
@@ -798,15 +783,23 @@ priv fn transform_strings_with_key(
     let output = ast_generate_source(ast, false)?
     let runtime_source =
         aesgcm_runtime_source(decoder_name, raw_decoder_name, key)
-    let (runtime_source, _, _, _, _) =
-        rename_with_semantics(runtime_source, [], mut names, false)?
+    let runtime_analysis = analyze_program_source(runtime_source.clone())?
+    let (renamed_runtime_source, _, _, _, _) =
+        rename_with_semantics(
+            runtime_source,
+            runtime_analysis.ast,
+            runtime_analysis.semantic,
+            [],
+            mut names,
+            false,
+        )?
     let prefix: str = ""
     for function_namespace in namespaces {
         if function_namespace == "" {
-            prefix.push(runtime_source)
+            prefix.push(renamed_runtime_source)
         } else {
             output.push("\nnamespace ${function_namespace}\n")
-            output.push(runtime_source)
+            output.push(renamed_runtime_source)
         }
     }
     if prefix != "" { output = "${prefix}\n${output}" }

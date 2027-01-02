@@ -99,8 +99,8 @@ priv fn transform_boolean_expressions(source: str, seed: u64) -> (str, u64) fail
         {
             continue
         }
-        let left = ast_clone_flatten_expr(mut ast, children[0])
-        let right = ast_clone_flatten_expr(mut ast, children[1])
+        let left = ast_clone_expression(mut ast, children[0])
+        let right = ast_clone_expression(mut ast, children[1])
         let replacement = if ((seed % 2u64) + (serial % 2u64)) % 2u64 == 0u64 {
             let not_left = ast_add_generated(mut ast, .Unary, "", "!", [left])
             let not_right = ast_add_generated(mut ast, .Unary, "", "!", [right])
@@ -307,12 +307,10 @@ priv fn float_literal_replacement(source: str, token: Token, seed: u64) -> str {
             seen_dot = true
             dot_count += 1u64
         } else if byte == '_' {
-            // Separators do not contribute to the decimal numerator.
         } else if digit(byte) {
             if seen_dot { fraction.push(text[index..index + 1u64].clone()) }
             else { whole.push(text[index..index + 1u64].clone()) }
         } else {
-            // Exponents, hex floats, and unusual spellings are left untouched.
             return ""
         }
     }
@@ -326,10 +324,6 @@ priv fn float_literal_replacement(source: str, token: Token, seed: u64) -> str {
     }
     let denominator: u64 = 1u64
     for _ in 0u64..fraction.len { denominator *= 10u64 }
-    // Integer-valued f64 operands remain exact below 2^53. For f32, keep
-    // operands below 2^23 so the diversified multiply/add forms stay exact.
-    // An unsuffixed literal can be inferred as f32 from its context, so use
-    // the stricter exact-integer ceiling unless f64 is explicitly requested.
     if (suffix == "f32" || suffix == "") &&
         (numerator > 5592405u64 || denominator > 8388607u64)
     {
@@ -382,9 +376,6 @@ priv fn transform_numbers(
     } else {
         (source.clone(), 0u64)
     }
-    // Refinement predicates are part of the type contract. Preserve their
-    // source exactly: Blood checks refined arguments against these bounds but
-    // does not generally prove equivalent arithmetic reconstructions at a call site.
     let ast = parse_ast(float_source)?
     let tokens = ast.tokens.view_of()
     let original_nodes = ast.nodes.len()

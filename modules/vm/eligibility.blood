@@ -1,0 +1,31 @@
+namespace fibrin
+
+priv fn vm_protected_function_keys(
+    ast: Ast,
+    model: SemanticModel,
+    seed: u64,
+) -> Vec<str> {
+    let protected: Vec<str> = []
+    for function in 0..ast.nodes.len() {
+        if !(ast.nodes[function].kind is .Function) { continue }
+        if vm_eligibility_reason(ast, model, function) != ""
+        { continue }
+        let body = vm_function_body(ast, function)
+        if body == std.u64.MAX { continue }
+        let program = vm_prepare_program(ast, model, function, body)
+        let runtime_seed = vm_namespace_encoding_seed(seed, "fibrin.program")
+        let layout_seed = vm_function_encoding_seed(
+            runtime_seed,
+            ast.nodes[function].span.lo,
+            ast.nodes[function].span.hi,
+        )
+        let layout_reason = vm_reorder_program_blocks(mut program, layout_seed)
+        if layout_reason != "" || program.reason != "" { continue }
+        let verification_reason = vm_verify_program(program, vm_parameter_count(ast, function))
+        if verification_reason != "" { continue }
+        if !vm_program_encoding_round_trips(program, runtime_seed) { continue }
+        protected.push(ast_function_key(ast, function))
+    }
+    protected
+}
+

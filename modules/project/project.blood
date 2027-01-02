@@ -11,10 +11,14 @@ priv struct ProjectReport {
     priv source_files: u64
     priv source_bytes: u64
     priv generated_bytes: u64
+    priv functions_analyzed: u64
+    priv preserved_bindings: u64
     priv mapping: str
     priv renamed: u64
     priv strings: u64
+    priv string_bytes: u64
     priv numbers: u64
+    priv number_expressions: u64
     priv booleans: u64
     priv comparisons: u64
     priv data_flow_operands: u64
@@ -189,7 +193,7 @@ priv fn project_virtualize_sources(
         if !combined.ends_with("\n") { combined.push("\n") }
     }
 
-    let combined_ast = parse_ast(combined.clone())?
+    let combined_ast = frontend_parse(combined.clone())?
     let combined_names = name_allocator(combined_ast, seed, strategy, character_set)
     let (
         project_vm_source,
@@ -250,16 +254,17 @@ priv fn project_transform(
         data_flow: config.data_flow,
         data_encoding: config.data_encoding,
         private_call_indirection: config.private_call_indirection,
-        // A project has one VM emission point after every source file has
-        // completed source-level rewriting. Do not emit per-file interpreters.
-        virtualize: false,
+        // Keep VM enabled in the configured plan, but defer it so only the
+        // project-scoped VM pass emits an interpreter after source rewrites.
+        virtualize: config.virtualize,
         defer_virtualization: config.virtualize,
+        project_mode: true,
         flatten: config.flatten,
         aggressive: config.aggressive,
         private_functions: false,
         name_strategy: config.name_strategy,
         name_character_set: config.name_character_set,
-        minify: false,
+        minify: config.minify,
         opaque_predicates: config.opaque_predicates,
         anti_debug: config.anti_debug,
     }
@@ -299,10 +304,14 @@ priv fn project_transform(
         source_files: 0,
         source_bytes: 0,
         generated_bytes: 0,
+        functions_analyzed: 0,
+        preserved_bindings: 0,
         mapping: "fibrin project symbol mapping v1\n# path\tsymbol_id\tkind\toriginal\tobfuscated\tdeclaration_byte\n",
         renamed: 0,
         strings: 0,
+        string_bytes: 0,
         numbers: 0,
+        number_expressions: 0,
         booleans: 0,
         comparisons: 0,
         data_flow_operands: 0,
@@ -334,7 +343,9 @@ priv fn project_transform(
             !project_is_blood_source(entries[i].relative_path)
         { continue }
         let source_path = std.path.join(root, entries[i].relative_path)
-        project_sources.push(std.sys.Fs.read_text(source_path)?)
+        let project_source = std.sys.Fs.read_text(source_path)?
+        report.source_bytes += project_source.len()
+        project_sources.push(project_source)
         project_paths.push(entries[i].relative_path.clone())
         project_entry_indices.push(i)
     }
@@ -381,15 +392,18 @@ priv fn project_transform(
         entries[i].is_source = true
         entries[i].transformed_source = result.text.clone()
         report.source_files += 1
-        report.source_bytes += source.len()
         report.generated_bytes += result.text.len()
+        report.functions_analyzed += result.functions
+        report.preserved_bindings += result.skipped
         for line in result.mapping.lines() {
             if line.starts_with("fibrin") || line.starts_with("#") { continue }
             report.mapping.push("${relative_path}\t${line}\n")
         }
         report.renamed += result.renamed
         report.strings += result.strings
+        report.string_bytes += result.string_bytes
         report.numbers += result.numbers
+        report.number_expressions += result.number_expressions
         report.booleans += result.boolean_expressions
         report.comparisons += result.comparison_expressions
         report.data_flow_operands += result.data_flow_operands
@@ -417,57 +431,99 @@ priv fn project_transform(
             report.skip_reasons.push("${relative_path}: ${reason}")
         }
     }
-    // In project mode, emit one VM after all source transformations complete.
-    if config.virtualize && project_entry_indices.len() > 0u64 {
-        let transformed_project_sources: Vec<str> = []
-        for entry_index in project_entry_indices {
-            transformed_project_sources.push(entries[entry_index].transformed_source.clone())
-        }
-        let project_vm = project_virtualize_sources(
-            transformed_project_sources.view_of(),
-            seed,
-            config.name_strategy,
-            config.name_character_set,
-        )?
-        for source_index in 0..project_entry_indices.len() {
-            entries[project_entry_indices[source_index]].transformed_source =
-                project_vm.sources[source_index].clone()
-        }
-        report.virtualization_eligible += project_vm.eligible
-        report.virtualized += project_vm.virtualized
-        report.virtualization_skipped += project_vm.skipped
-        if project_vm.report != "" {
-            report.virtualization_report.push("whole-project VM image:\n")
-            report.virtualization_report.push(project_vm.report)
-        }
+    // Project-scoped work is dispatched from the same authoritative pass plan
+    // used by the single-file executor and CLI. Every file pass has completed
+    // for every source unit before the first project pass is considered ready.
+    let project_specs = transform_pass_specs_for_scope(project_config, .Project)
+    let completed_project_passes: Vec<TransformPass> = []
+    for pass in transform_pass_plan_for_scope(project_config, .File) {
+        completed_project_passes.push(pass)
     }
-
-    // A constant used only by a function that was virtualized may become
-    // dead after its value has been embedded in bytecode. Resolve liveness
-    // across the whole transformed project before removing private constants.
-    let final_sources: Vec<str> = []
-    let final_source_entries: Vec<u64> = []
-    for i in 0..entries.len() {
-        if entries[i].is_source {
-            final_sources.push(entries[i].transformed_source.clone())
-            final_source_entries.push(i)
-        }
-    }
-    if final_sources.len() > 0u64 {
-        let cleaned_sources = eliminate_project_dead_private_constants(final_sources)?
-        for i in 0..final_source_entries.len() {
-            let compacted = if config.minify {
-                fibrin.modules.source.compact_source(cleaned_sources[i])?
-            } else {
-                cleaned_sources[i].clone()
+    for spec in project_specs {
+        if !transform_pass_prerequisites_satisfied(
+            spec.prerequisites.view_of(), completed_project_passes.view_of(),
+        ) {
+            fail FrontendError {
+                kind: .Unsupported,
+                at: 0u64,
+                message: "project pass prerequisite was not completed before ${transform_pass_label(spec.pass)}",
             }
-            let cleaned = validate_generated_source(compacted)?
-            entries[final_source_entries[i]].transformed_source = cleaned
         }
-        report.generated_bytes = 0u64
-        for i in 0..final_source_entries.len() {
-            report.generated_bytes += entries[final_source_entries[i]].transformed_source.len()
+        match spec.pass {
+            .ProjectVirtualization => {
+                if project_entry_indices.len() > 0u64 {
+                    let transformed_project_sources: Vec<str> = []
+                    for entry_index in project_entry_indices {
+                        transformed_project_sources.push(entries[entry_index].transformed_source.clone())
+                    }
+                    let project_vm = project_virtualize_sources(
+                        transformed_project_sources.view_of(),
+                        seed,
+                        config.name_strategy,
+                        config.name_character_set,
+                    )?
+                    for source_index in 0..project_entry_indices.len() {
+                        entries[project_entry_indices[source_index]].transformed_source =
+                            project_vm.sources[source_index].clone()
+                    }
+                    report.virtualization_eligible += project_vm.eligible
+                    report.virtualized += project_vm.virtualized
+                    report.virtualization_skipped += project_vm.skipped
+                    if project_vm.report != "" {
+                        report.virtualization_report.push("whole-project VM image:\n")
+                        report.virtualization_report.push(project_vm.report)
+                    }
+                }
+            }
+            .ProjectCleanup => {
+                // VM-emitted functions may make formerly referenced private
+                // constants dead. Resolve liveness across all files together.
+                let final_sources: Vec<str> = []
+                let final_source_entries: Vec<u64> = []
+                for entry_index in 0..entries.len() {
+                    if entries[entry_index].is_source {
+                        final_sources.push(entries[entry_index].transformed_source.clone())
+                        final_source_entries.push(entry_index)
+                    }
+                }
+                if final_sources.len() > 0u64 {
+                    let cleaned_sources = eliminate_project_dead_private_constants(final_sources)?
+                    for source_index in 0..final_source_entries.len() {
+                        entries[final_source_entries[source_index]].transformed_source =
+                            cleaned_sources[source_index].clone()
+                    }
+                }
+            }
+            .Minify => {
+                for entry_index in 0..entries.len() {
+                    if !entries[entry_index].is_source { continue }
+                    entries[entry_index].transformed_source =
+                        fibrin.modules.source.compact_source(
+                            entries[entry_index].transformed_source.clone(),
+                        )?
+                }
+            }
+            .ProjectValidation => {
+                report.generated_bytes = 0u64
+                for entry_index in 0..entries.len() {
+                    if !entries[entry_index].is_source { continue }
+                    let watermarked = fibrin.modules.source.append_fibrin_watermark(
+                        entries[entry_index].transformed_source.clone(),
+                    )
+                    let validated = validate_generated_source(watermarked)?
+                    entries[entry_index].transformed_source = validated
+                    report.generated_bytes += entries[entry_index].transformed_source.len()
+                }
+            }
+            _ => {
+                fail FrontendError {
+                    kind: .Unsupported,
+                    at: 0u64,
+                    message: "file-scoped pass reached the project executor",
+                }
+            }
         }
+        completed_project_passes.push(spec.pass)
     }
     if report.source_files == 0 {
         fail FrontendError {

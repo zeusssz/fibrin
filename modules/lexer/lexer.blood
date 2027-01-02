@@ -1,0 +1,287 @@
+namespace fibrin
+
+priv fn alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn word_tail(b: u8) -> bool {
+    alpha(b) || digit(b)
+}
+
+priv fn space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn push_token(
+    mut tokens: Vec<Token>,
+    kind: TokenKind,
+    lo: u64,
+    hi: u64,
+    newline_before: bool,
+    interpolated: bool,
+) {
+    tokens.push(Token { kind, lo, hi, newline_before, interpolated })
+}
+
+priv fn punct_len(source: str, at: u64) -> u64 {
+    let n = source.len()
+    let b = source.byte(at)
+    if at + 2 < n {
+        let a = source.byte(at + 1)
+        let c = source.byte(at + 2)
+        if (b == '.' && a == '.' && c == '=') ||
+            (b == '<' && a == '<' && c == '=') ||
+            (b == '>' && a == '>' && c == '=')
+        {
+            return 3
+        }
+    }
+    if at + 1 < n {
+        let a = source.byte(at + 1)
+        if (b == '=' && (a == '>' || a == '=')) ||
+            (b == '!' && a == '=') ||
+            (b == '<' && (a == '=' || a == '<')) ||
+            (b == '>' && (a == '=' || a == '>')) ||
+            (b == '-' && a == '>') ||
+            (b == '.' && a == '.') ||
+            (b == '&' && a == '&') ||
+            (b == '|' && a == '|') ||
+            (b == '?' && a == '?') ||
+            (a == '=' && (b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '&' || b == '|' || b == '^'))
+        {
+            return 2
+        }
+    }
+    1
+}
+
+priv fn lex_error(at: u64, message: str) -> FrontendError {
+    FrontendError { kind: .Lex, at, message: message.clone() }
+}
+
+priv fn lex_quoted(source: str, start: u64, quote: u8, triple: bool) -> (u64, bool) fails { FrontendError } {
+    let n = source.len()
+    let at = start + if triple { 3u64 } else { 1u64 }
+    let interpolated: bool = false
+    while at < n {
+        let b = source.byte(at)
+        if b == '\\' {
+            at += if at + 1 < n { 2u64 } else { 1u64 }
+        } else if b == '$' {
+            interpolated = true
+            at += 1
+        } else if triple {
+            if b == quote && at + 2 < n && source.byte(at + 1) == quote && source.byte(at + 2) == quote {
+                return (at + 3, interpolated)
+            }
+            at += 1
+        } else if b == quote {
+            return (at + 1, interpolated)
+        } else {
+            at += 1
+        }
+    }
+    fail lex_error(start, "unterminated string or character literal")
+}
+
+priv fn raw_string_has_opener(source: str, start: u64) -> bool {
+    if start >= source.len() || source.byte(start) != 'r' { return false }
+    let quote_at = start + 1u64
+    while quote_at < source.len() && source.byte(quote_at) == '#' { quote_at += 1u64 }
+    quote_at < source.len() && source.byte(quote_at) == '"'
+}
+
+priv fn lex_raw_string(source: str, start: u64) -> Option<u64> {
+    let n = source.len()
+    if start + 1 >= n || source.byte(start) != 'r' { return .None }
+    let quote_at: u64 = start + 1
+    while quote_at < n && source.byte(quote_at) == '#' { quote_at += 1 }
+    if quote_at >= n || source.byte(quote_at) != '"' { return .None }
+    let hashes = quote_at - start - 1
+    let triple = quote_at + 2 < n && source.byte(quote_at + 1) == '"' && source.byte(quote_at + 2) == '"'
+    let body_at = quote_at + if triple { 3u64 } else { 1u64 }
+    let at = body_at
+    while at < n {
+        let close_width = if triple { 3u64 } else { 1u64 }
+        if source.byte(at) == '"' && at + close_width + hashes <= n {
+            let j = at + close_width
+            let found = true
+            for _ in 0..hashes {
+                if j >= n || source.byte(j) != '#' { found = false }
+                j += 1
+            }
+            if found { return .Some(j) }
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn delimiter_open(text: str) -> bool {
+    text == "(" || text == "[" || text == "{"
+}
+
+priv fn delimiter_close(text: str) -> bool {
+    text == ")" || text == "]" || text == "}"
+}
+
+priv fn closes(open: str, close: str) -> bool {
+    (open == "(" && close == ")") ||
+        (open == "[" && close == "]") ||
+        (open == "{" && close == "}")
+}
+
+priv struct OpenToken {
+    priv index: u64
+    priv text: str
+}
+
+priv fn delimiter_error(at: u64, message: str) -> FrontendError {
+    FrontendError { kind: .Delimiter, at, message: message.clone() }
+}
+
+priv fn pair_delimiters(source: str, tokens: [Token]) -> Vec<u64> fails { FrontendError } {
+    let pairs = Vec.filled<u64>(tokens.len(), std.u64.MAX)
+    let stack: Vec<OpenToken> = []
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if !(token.kind is .Punctuation) { continue }
+        let text = token_text(source, token)
+        if delimiter_open(text) {
+            let opened = OpenToken { index: i, text: text.to_owned() }
+            if depth == stack.len() { stack.push(opened) } else { stack[depth] = opened }
+            depth += 1
+        } else if delimiter_close(text) {
+            if depth == 0 { fail delimiter_error(token.lo, "unexpected closing delimiter") }
+            depth -= 1
+            let open = stack[depth]
+            if !closes(open.text, text) {
+                fail delimiter_error(token.lo, "mismatched closing delimiter")
+            }
+            pairs[i] = open.index
+            pairs[open.index] = i
+        }
+    }
+    if depth > 0 {
+        let open = stack[depth - 1]
+        fail delimiter_error(tokens[open.index].lo, "unclosed delimiter")
+    }
+    pairs
+}
+
+pub fn lex(source: str) -> Lexed fails { FrontendError } {
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    let pending_newline: bool = false
+    while at < source.len() {
+        let b = source.byte(at)
+        if space(b) {
+            if b == '\n' { pending_newline = true }
+            at += 1
+            continue
+        }
+        if b == '/' && at + 1 < source.len() && source.byte(at + 1) == '/' {
+            at += 2
+            while at < source.len() && source.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        if b == 'r' {
+            if lex_raw_string(source, at) is .Some(end) {
+                push_token(mut tokens, .String, at, end, pending_newline, false)
+                pending_newline = false
+                at = end
+                continue
+            }
+            if raw_string_has_opener(source, at) {
+                fail lex_error(at, "unterminated raw string literal")
+            }
+            if at + 2 < source.len() && source.byte(at + 1) == '#' && alpha(source.byte(at + 2)) {
+                let end = at + 3
+                while end < source.len() && word_tail(source.byte(end)) { end += 1 }
+                push_token(mut tokens, .Word, at, end, pending_newline, false)
+                pending_newline = false
+                at = end
+                continue
+            }
+        }
+        if alpha(b) {
+            let start = at
+            at += 1
+            while at < source.len() && word_tail(source.byte(at)) { at += 1 }
+            push_token(mut tokens, .Word, start, at, pending_newline, false)
+            pending_newline = false
+            continue
+        }
+        if digit(b) {
+            let start = at
+            at += 1
+            while at < source.len() {
+                let c = source.byte(at)
+                if word_tail(c) { at += 1 }
+                else if c == '.' && at + 1 < source.len() && digit(source.byte(at + 1)) { at += 1 }
+                else { break }
+            }
+            push_token(mut tokens, .Number, start, at, pending_newline, false)
+            pending_newline = false
+            continue
+        }
+        if b == '"' {
+            let triple = at + 2 < source.len() && source.byte(at + 1) == '"' && source.byte(at + 2) == '"'
+            let (end, interpolated) = lex_quoted(source, at, '"', triple)?
+            push_token(mut tokens, .String, at, end, pending_newline, interpolated)
+            pending_newline = false
+            at = end
+            continue
+        }
+        if b == '\'' {
+            let (end, _) = lex_quoted(source, at, '\'', false)?
+            push_token(mut tokens, .Character, at, end, pending_newline, false)
+            pending_newline = false
+            at = end
+            continue
+        }
+        let width = punct_len(source, at)
+        push_token(mut tokens, .Punctuation, at, at + width, pending_newline, false)
+        pending_newline = false
+        at += width
+    }
+    let pairs = pair_delimiters(source, tokens.view_of())?
+    Lexed { tokens, pairs }
+}
+
+test "lexer ignores comments and keeps quoted text atomic" {
+    let src = "fn f() { // let hidden = 1\n let x = \"let y = 2\"; let z = r#\"let q = 3\"# }"
+    let result = lex(src)?
+    assert result.tokens.len() == 15
+    assert result.tokens[8].kind is .String
+    assert result.tokens[8].interpolated == false
+}
+
+test "lexer rejects unterminated raw strings without reinterpreting their contents" {
+    let failed = try {
+        let _ = lex("let value = r#\"raw text\" tail")?
+        false
+    } catch {
+        FrontendError { kind: .Lex, .. } => true
+        FrontendError { .. } => false
+    }
+    assert failed
+    let raw_identifier = lex("let value = r#type")?
+    assert raw_identifier.tokens[3].kind is .Word
+}
+
+test "lexer records interpolation and rejects unclosed delimiters" {
+    let src = "let text = \"hello $$name\""
+    let result = lex(src)?
+    assert result.tokens[3].interpolated
+    let broken = try { lex("fn f() {")? } catch {
+        FrontendError { kind: .Delimiter, .. } => Lexed { tokens: [], pairs: [] }
+        FrontendError { .. } => Lexed { tokens: [], pairs: [] }
+    }
+    assert broken.tokens.len() == 0
+}

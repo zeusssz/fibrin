@@ -418,7 +418,7 @@ priv fn transform_private_calls(
             } else { "" }
             if parameter_type == "" { break }
             let argument_name = fresh_name(mut names, .Local)
-            let argument_value = ast_clone_flatten_expr(
+            let argument_value = ast_clone_expression(
                 mut ast,
                 original_children[argument_index + 1u64],
             )
@@ -437,10 +437,20 @@ priv fn transform_private_calls(
             argument_names.push(argument_name)
             argument_index += 1u64
         }
-        let fallback_chain: u64 = std.u64.MAX
-        let last_target = groups[group_index].targets.len() - 1u64
-        for reverse_index in 0..last_target {
-            let branch_index = last_target - reverse_index - 1u64
+        let fallback_indices: Vec<u64> = []
+        for candidate_index in 0..groups[group_index].targets.len() {
+            if candidate_index != target_index {
+                fallback_indices.push(candidate_index)
+            }
+        }
+        let fallback_last = fallback_indices.len() - 1u64
+        let fallback_chain = transform_generated_direct_call(
+            mut ast,
+            groups[group_index].targets[fallback_indices[fallback_last]],
+            argument_names.view_of(),
+        )
+        for reverse_index in 0..fallback_last {
+            let branch_index = fallback_indices[fallback_last - reverse_index - 1u64]
             let selector = ast_add_generated_leaf(
                 mut ast,
                 .Number,
@@ -463,13 +473,6 @@ priv fn transform_private_calls(
                 groups[group_index].targets[branch_index],
                 argument_names.view_of(),
             )
-            let else_call = if fallback_chain == std.u64.MAX {
-                transform_generated_direct_call(
-                    mut ast,
-                    groups[group_index].targets[last_target],
-                    argument_names.view_of(),
-                )
-            } else { fallback_chain }
             let then_branch = ast_add_generated(
                 mut ast,
                 .Block,
@@ -482,7 +485,7 @@ priv fn transform_private_calls(
                 .Block,
                 "",
                 "",
-                [else_call],
+                [fallback_chain],
             )
             fallback_chain = ast_add_generated(
                 mut ast,

@@ -1,0 +1,27 @@
+namespace fibrin
+
+@derive(Copy)
+pub struct TransformConfig {
+    pub rename: bool = true
+    pub strings: bool = true
+    pub numbers: bool = true
+    pub expressions: bool = true
+    pub control_flow: bool = true
+    pub booleans: bool = true
+    pub comparisons: bool = true
+    pub data_flow: bool = false
+    pub data_encoding: bool = false
+    pub private_call_indirection: bool = false
+    pub virtualize: bool = false
+    pub defer_virtualization: bool = false
+    pub project_mode: bool = false
+    pub flatten: bool = false
+    pub aggressive: bool = false
+    pub private_functions: bool = true
+    pub name_strategy: NameStrategy = .Mixed
+    pub name_character_set: NameCharacterSet = .Alphanumeric
+    pub minify: bool = false
+    pub opaque_predicates: bool = false
+    pub anti_debug: bool = false
+}
+

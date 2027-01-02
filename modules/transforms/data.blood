@@ -198,7 +198,7 @@ priv fn transform_encoded_tables(
 
         for index_id in indices {
             let source_index = ast.nodes[index_id].children[1]
-            let index_expression = ast_clone_flatten_expr(mut ast, source_index)
+            let index_expression = ast_clone_expression(mut ast, source_index)
             let callee = ast_add_generated_leaf(mut ast, .Name, decoder_name)
             let decoded_read = ast_add_generated(
                 mut ast,
@@ -234,9 +234,6 @@ priv fn transform_encoded_locals(
     let init_lo = Vec.filled<u64>(model.symbols.len(), std.u64.MAX)
     let init_hi = Vec.filled<u64>(model.symbols.len(), std.u64.MAX)
     for _ in model.symbols { masks.push("") }
-
-    // Only encode locals whose value is read-only after initialization. This
-    // avoids changing assignment, borrow, aliasing, or closure-capture semantics.
     for symbol_index in 0..model.symbols.len() {
         let symbol = model.symbols[symbol_index]
         if !(symbol.kind is .Local) ||
@@ -287,10 +284,6 @@ priv fn transform_encoded_locals(
         init_hi[symbol_index] = ast.nodes[initializer].span.hi
     }
 
-    // Initializer edits must be disjoint. When one encoded initializer
-    // contains another local declaration (for example, a block expression),
-    // keep the nested binding in its source representation rather than emit
-    // overlapping edits that could corrupt the enclosing expression.
     for inner_index in 0..model.symbols.len() {
         if !encoded[inner_index] { continue }
         for outer_index in 0..model.symbols.len() {
@@ -309,11 +302,6 @@ priv fn transform_encoded_locals(
 
     let edits: Vec<Edit> = []
     let encoded_count: u64 = 0u64
-
-    // Immutable integer parameters are stored in an encoded local slot at
-    // function entry. Every read decodes from that slot. Mutable parameters
-    // remain untouched; reads nested in an encoded initializer are rewritten
-    // inside that initializer so source edits never overlap.
     let parameter_encoded = Vec.filled<bool>(model.symbols.len(), false)
     let parameter_masks: Vec<str> = []
     let parameter_slots: Vec<str> = []
@@ -349,9 +337,6 @@ priv fn transform_encoded_locals(
         encoded_count += 1u64
     }
 
-    // Replace initializers as a unit. References to already-encoded locals
-    // inside another initializer are rewritten inside that fragment first,
-    // keeping the final source edits non-overlapping.
     for symbol_index in 0..model.symbols.len() {
         if !encoded[symbol_index] { continue }
         let lo = init_lo[symbol_index]
@@ -384,8 +369,6 @@ priv fn transform_encoded_locals(
         encoded_count += 1u64
     }
 
-    // Rewrite remaining local and parameter reads. A reference already folded
-    // into an initializer edit must not produce a second overlapping edit.
     for reference in model.references {
         let symbol_index = reference.symbol
         let inside_initializer = false
@@ -414,7 +397,6 @@ priv fn transform_encoded_locals(
         }
     }
 
-    // Insert one encoded-parameter prelude per function, after its opening brace.
     for function in 0..function_preludes.len() {
         if function_preludes[function] == "" { continue }
         let body = for child in ast.nodes[function].children {
@@ -436,10 +418,6 @@ priv fn transform_encoded_locals(
     (output, encoded_count)
 }
 
-// Mutable integer locals store XOR representations. Pure XOR trees are
-// rewritten over those stored values; other supported writes decode and
-// re-encode. Compound assignments, mutable borrows, and calls in writes are
-// excluded until their alias/effect semantics can be proven safe.
 priv fn transform_encoded_mutable_locals(
     source: str,
     seed: u64,
@@ -525,8 +503,6 @@ priv fn transform_encoded_mutable_locals(
     let encoded_count: u64 = 0u64
     let encoded_xor_expressions: u64 = 0u64
 
-    // Encode initial values, decoding any other selected variable referenced
-    // within an initializer before the destination mask is applied.
     for symbol_index in 0..model.symbols.len() {
         if !encoded[symbol_index] { continue }
         let lo = init_lo[symbol_index]
@@ -591,8 +567,6 @@ priv fn transform_encoded_mutable_locals(
         encoded_count += 1u64
     }
 
-    // A write target remains the encoded storage slot. Its right-hand side is
-    // decoded first and XORed with the same mask before being stored.
     for reference_index in 0..model.references.len() {
         let rhs = write_rhs[reference_index]
         if rhs == std.u64.MAX { continue }
@@ -660,8 +634,6 @@ priv fn transform_encoded_mutable_locals(
         handled[reference_index] = true
     }
 
-    // Decode ordinary reads. LHS references and reads already rewritten inside
-    // initializer/write fragments are deliberately excluded to avoid overlap.
     for reference_index in 0..model.references.len() {
         let reference = model.references[reference_index]
         let symbol_index = reference.symbol
@@ -680,424 +652,4 @@ priv fn transform_encoded_mutable_locals(
     let output = apply_edits(source, move edits)?
     let _ = validate_generated_source(output)?
     (output, encoded_count, encoded_xor_expressions)
-}
-
-priv fn dataflow_name_integer_type(
-    ast: Ast,
-    model: SemanticModel,
-    name_node: u64,
-) -> str {
-    if name_node >= ast.nodes.len() || !(ast.nodes[name_node].kind is .Name) { return "" }
-    let symbol_id = semantic_reference_for_node(model, name_node)
-    if symbol_id == std.u64.MAX || symbol_id >= model.symbols.len() { return "" }
-    let symbol = model.symbols[symbol_id]
-    if !(symbol.kind is .Local) && !(symbol.kind is .Parameter) &&
-        !(symbol.kind is .Pattern)
-    { return "" }
-    let inferred = semantic_inferred_declaration_type(ast, model, symbol.declaration)
-    if cfg_is_integer_type(inferred) { return inferred }
-    if symbol.kind is .Pattern {
-        let parent = ast.nodes[symbol.declaration].parent
-        if parent != std.u64.MAX && parent < ast.nodes.len() &&
-            ast.nodes[parent].kind is .For && ast.nodes[parent].children.len() == 3u64
-        {
-            let range = ast.nodes[ast.nodes[parent].children[1]]
-            if range.kind is .Binary && range.op == ".." && range.children.len() == 2u64 {
-                let start = range.children[0]
-                let end = range.children[1]
-                let start_type = semantic_inferred_expression_type(ast, model, start)
-                let end_type = semantic_inferred_expression_type(ast, model, end)
-                if cfg_is_integer_type(start_type) &&
-                    (end_type == start_type || semantic_unsuffixed_integer_literal(ast, end))
-                { return start_type }
-                if cfg_is_integer_type(end_type) &&
-                    (start_type == end_type || semantic_unsuffixed_integer_literal(ast, start))
-                { return end_type }
-            }
-        }
-    }
-    ""
-}
-
-priv fn dataflow_name_is_typed_integer(
-    ast: Ast,
-    model: SemanticModel,
-    name_node: u64,
-) -> bool {
-    cfg_is_integer_type(dataflow_name_integer_type(ast, model, name_node))
-}
-
-priv fn dataflow_is_arithmetic(op: str) -> bool {
-    op == "+" || op == "-" || op == "*" || op == "/" ||
-        op == "%" || op == "^" || op == "&" || op == "|" ||
-        op == "<<" || op == ">>"
-}
-
-priv fn dataflow_is_inert_integer_leaf(source: str, ast: Ast, model: SemanticModel, node_id: u64) -> bool {
-    let unwrapped = dataflow_unwrap_expression(ast, node_id)
-    let node = ast.nodes[unwrapped]
-    if node.kind is .Number {
-        let token_at = ast_token_index(ast, node.span)
-        if token_at is .None { return false }
-        return parse_integer_literal(source, ast.tokens[token_at.unwrap_or(0)]) is .Some
-    }
-    if node.kind is .Name {
-        return dataflow_name_is_typed_integer(ast, model, unwrapped)
-    }
-    false
-}
-
-priv fn dataflow_unwrap_expression(ast: Ast, node_id: u64) -> u64 {
-    let current = node_id
-    while current < ast.nodes.len() && ast.nodes[current].kind is .Tuple &&
-        ast.nodes[current].children.len() == 1u64
-    {
-        current = ast.nodes[current].children[0]
-    }
-    current
-}
-
-priv fn dataflow_value_position(ast: Ast, node_id: u64) -> u64 {
-    // Parenthesized expressions are represented by one-child Tuple nodes.
-    // Climb only these transparent wrappers; never cross a real expression.
-    let current = node_id
-    while ast.nodes[current].parent != std.u64.MAX {
-        let parent_id = ast.nodes[current].parent
-        if parent_id >= ast.nodes.len() { break }
-        let parent = ast.nodes[parent_id]
-        if !(parent.kind is .Tuple) || parent.children.len() != 1u64 ||
-            parent.children[0] != current
-        { break }
-        current = parent_id
-    }
-    current
-}
-
-priv fn dataflow_node_is_integer_expr(
-    source: str,
-    ast: Ast,
-    model: SemanticModel,
-    node_id: u64,
-) -> bool {
-    let unwrapped = dataflow_unwrap_expression(ast, node_id)
-    let node = ast.nodes[unwrapped]
-    if node.kind is .Tuple && node.children.len() == 1u64 {
-        return dataflow_node_is_integer_expr(source, ast, model, node.children[0])
-    }
-    if node.kind is .Number {
-        let token_at = ast_token_index(ast, node.span)
-        if token_at is .None { return false }
-        return parse_integer_literal(source, ast.tokens[token_at.unwrap_or(0)]) is .Some
-    }
-    if node.kind is .Name {
-        return dataflow_name_is_typed_integer(ast, model, unwrapped)
-    }
-    if node.kind is .Binary && node.children.len() == 2 && dataflow_is_arithmetic(node.op) {
-        return dataflow_node_is_integer_expr(source, ast, model, node.children[0]) &&
-            dataflow_node_is_integer_expr(source, ast, model, node.children[1])
-    }
-    false
-}
-
-priv fn dataflow_node_is_xor_tree(
-    source: str,
-    ast: Ast,
-    model: SemanticModel,
-    node_id: u64,
-) -> bool {
-    let unwrapped = dataflow_unwrap_expression(ast, node_id)
-    if unwrapped >= ast.nodes.len() { return false }
-    let node = ast.nodes[unwrapped]
-    if node.kind is .Number {
-        let token_at = ast_token_index(ast, node.span)
-        if token_at is .None { return false }
-        return parse_integer_literal(source, ast.tokens[token_at.unwrap_or(0)]) is .Some
-    }
-    if node.kind is .Name {
-        return dataflow_name_is_typed_integer(ast, model, unwrapped)
-    }
-    node.kind is .Binary && node.op == "^" && node.children.len() == 2u64 &&
-        dataflow_node_is_xor_tree(source, ast, model, node.children[0]) &&
-        dataflow_node_is_xor_tree(source, ast, model, node.children[1])
-}
-
-priv fn dataflow_node_has_xor(ast: Ast, node_id: u64) -> bool {
-    let unwrapped = dataflow_unwrap_expression(ast, node_id)
-    unwrapped < ast.nodes.len() && ast.nodes[unwrapped].kind is .Binary &&
-        ast.nodes[unwrapped].op == "^"
-}
-
-priv fn dataflow_encode_xor_tree(
-    source: str,
-    ast: Ast,
-    model: SemanticModel,
-    node_id: u64,
-    destination_mask: u64,
-    destination_type: str,
-    encoded: [bool],
-    mask_values: [u64],
-) -> Option<str> {
-    if !dataflow_node_is_xor_tree(source, ast, model, node_id) {
-        return .None
-    }
-    let node = ast.nodes[node_id]
-    let correction = destination_mask
-    let rewritten: str = ""
-    let cursor = node.span.lo
-    for reference in model.references {
-        if reference.span.lo < node.span.lo || reference.span.hi > node.span.hi ||
-            reference.symbol >= encoded.len() || !encoded[reference.symbol]
-        { continue }
-        if reference.span.lo < cursor { return .None }
-        rewritten.push(source[cursor..reference.span.lo])
-        rewritten.push(model.symbols[reference.symbol].name)
-        cursor = reference.span.hi
-        correction ^= mask_values[reference.symbol]
-    }
-    rewritten.push(source[cursor..node.span.hi])
-    let output = if correction == 0u64 {
-        "(${rewritten})"
-    } else {
-        "(${rewritten} ^ ${hex_u64(correction)}${destination_type})"
-    }
-    return .Some(output)
-}
-
-priv fn dataflow_integer_expr_type(
-    ast: Ast,
-    model: SemanticModel,
-    node_id: u64,
-) -> str {
-    if node_id >= ast.nodes.len() { return "" }
-    let inferred = semantic_inferred_expression_type(ast, model, node_id)
-    if cfg_is_integer_type(inferred) { return inferred }
-    let node = ast.nodes[dataflow_unwrap_expression(ast, node_id)]
-    if node.kind is .Name {
-        return dataflow_name_integer_type(ast, model, dataflow_unwrap_expression(ast, node_id))
-    }
-    if node.kind is .Binary && node.children.len() == 2u64 &&
-        dataflow_is_arithmetic(node.op)
-    {
-        let left_type = dataflow_integer_expr_type(ast, model, node.children[0])
-        let right_type = dataflow_integer_expr_type(ast, model, node.children[1])
-        if cfg_is_integer_type(left_type) &&
-            (right_type == left_type || semantic_unsuffixed_integer_literal(ast, node.children[1]))
-        { return left_type }
-        if cfg_is_integer_type(right_type) &&
-            (left_type == right_type || semantic_unsuffixed_integer_literal(ast, node.children[0]))
-        { return right_type }
-    }
-    ""
-}
-priv fn transform_data_flow(
-    source: str,
-    mut names: NameAllocator,
-) -> (str, u64, u64) fails { FrontendError } {
-    let ast = parse_ast(source)?
-    let model = analyze_ast(ast)
-    let original_nodes = ast.nodes.len()
-    let operand_materializations: u64 = 0
-    let dependency_materializations: u64 = 0
-    for node_id in 0..original_nodes {
-        let node_kind = ast.nodes[node_id].kind
-        let node_children = ast.nodes[node_id].children.clone()
-        let node_op = ast.nodes[node_id].op.clone()
-        if !(node_kind is .Binary) || node_children.len() != 2 ||
-            !dataflow_is_arithmetic(node_op)
-        { continue }
-        let value_node = dataflow_value_position(ast, node_id)
-        let parent_id = ast.nodes[value_node].parent
-        if parent_id == std.u64.MAX || parent_id >= ast.nodes.len() { continue }
-        let parent = ast.nodes[parent_id]
-        let is_initializer = if parent.kind is .Let {
-            let parent_children = parent.children
-            for child in parent_children {
-                if !(ast.nodes[child].kind is .Type) { break child == value_node }
-            } else { false }
-        } else {
-            false
-        }
-        let is_block_tail: bool = false
-        if parent.kind is .Block && parent.children.len() > 0 {
-            is_block_tail = parent.children[parent.children.len() - 1u64] == value_node
-        }
-        let is_return_value: bool = false
-        if parent.kind is .Return && parent.children.len() == 1u64 {
-            is_return_value = parent.children[0] == value_node
-        }
-        let assignment_type: str = ""
-        let is_assignment_value: bool = false
-        if parent.kind is .Binary && parent.op == "=" &&
-            parent.children.len() == 2u64 && parent.children[1] == value_node
-        {
-            let assignment_target = dataflow_unwrap_expression(ast, parent.children[0])
-            if ast.nodes[assignment_target].kind is .Name &&
-                dataflow_name_is_typed_integer(ast, model, assignment_target)
-            {
-                is_assignment_value = true
-                assignment_type = dataflow_name_integer_type(ast, model, assignment_target)
-            }
-        }
-        if !is_initializer && !is_block_tail && !is_return_value && !is_assignment_value {
-            continue
-        }
-        let function = ast_enclosing_function(ast, node_id)
-        if function == std.u64.MAX { continue }
-        let left_id = dataflow_unwrap_expression(ast, node_children[0])
-        let right_id = dataflow_unwrap_expression(ast, node_children[1])
-        let left_kind = ast.nodes[left_id].kind
-        let right_kind = ast.nodes[right_id].kind
-        let left_op = ast.nodes[left_id].op.clone()
-        let right_op = ast.nodes[right_id].op.clone()
-        // When both operands are independent pure arithmetic trees, extract
-        // each one into its own typed temporary. This keeps the original
-        // left-to-right order while ensuring both nested dependencies are
-        // actually materialized rather than leaving one embedded in the final
-        // operation.
-        if left_kind is .Binary && dataflow_is_arithmetic(left_op) &&
-            right_kind is .Binary && dataflow_is_arithmetic(right_op) &&
-            dataflow_node_is_integer_expr(source, ast, model, left_id) &&
-            dataflow_node_is_integer_expr(source, ast, model, right_id)
-        {
-            let expression_type = dataflow_integer_expr_type(ast, model, node_id)
-            let expression_type = if expression_type != "" { expression_type } else { assignment_type.clone() }
-            let left_type = dataflow_integer_expr_type(ast, model, left_id)
-            let right_type = dataflow_integer_expr_type(ast, model, right_id)
-            let left_type = if left_type != "" { left_type } else { expression_type.clone() }
-            let right_type = if right_type != "" { right_type } else { expression_type.clone() }
-            if left_type == "" || right_type == "" || left_type != right_type ||
-                !cfg_is_integer_type(left_type)
-            { continue }
-            let left_name = fresh_name(mut names, .Generated)
-            let right_name = fresh_name(mut names, .Generated)
-            let left_type_node = ast_add_generated_leaf(mut ast, .Type, left_type)
-            let right_type_node = ast_add_generated_leaf(mut ast, .Type, right_type)
-            let left_value = ast_clone_flatten_expr(mut ast, left_id)
-            let right_value = ast_clone_flatten_expr(mut ast, right_id)
-            let left_binding = ast_add_generated(mut ast, .Let, left_name, "", [left_type_node, left_value])
-            let right_binding = ast_add_generated(mut ast, .Let, right_name, "", [right_type_node, right_value])
-            let left_ref = ast_add_generated_leaf(mut ast, .Name, left_name)
-            let right_ref = ast_add_generated_leaf(mut ast, .Name, right_name)
-            let expression = ast_add_generated(
-                mut ast, .Binary, "", node_op, [left_ref, right_ref],
-            )
-            let block = ast_add_generated(
-                mut ast, .Block, "", "", [left_binding, right_binding, expression],
-            )
-            ast_replace_node(mut ast, node_id, block)
-            operand_materializations += 1u64
-            dependency_materializations += 1u64
-            continue
-        }
-        // Materialize both operands when they are inert scalar leaves. Nested
-        // arithmetic is handled by the dependency path below, so the report
-        // distinguishes leaf operands from extracted subexpressions instead
-        // of counting both as operand blocks. The bindings preserve source
-        // left-to-right evaluation order.
-        if dataflow_is_inert_integer_leaf(source, ast, model, left_id) &&
-            dataflow_is_inert_integer_leaf(source, ast, model, right_id)
-        {
-            let left_type = dataflow_integer_expr_type(ast, model, left_id)
-            let right_type = dataflow_integer_expr_type(ast, model, right_id)
-            let inferred_expression_type = dataflow_integer_expr_type(ast, model, node_id)
-            let expression_type = if inferred_expression_type != "" {
-                inferred_expression_type
-            } else { assignment_type.clone() }
-            let left_type = if left_type != "" { left_type } else { expression_type.clone() }
-            let right_type = if right_type != "" { right_type } else { expression_type.clone() }
-            if left_type == "" || right_type == "" ||
-                left_type != right_type || !cfg_is_integer_type(left_type)
-            { continue }
-            let left_name = fresh_name(mut names, .Generated)
-            let right_name = fresh_name(mut names, .Generated)
-            let left_type_node = ast_add_generated_leaf(mut ast, .Type, left_type)
-            let right_type_node = ast_add_generated_leaf(mut ast, .Type, right_type)
-            let left_value = ast_clone_flatten_expr(mut ast, left_id)
-            let right_value = ast_clone_flatten_expr(mut ast, right_id)
-            let left_binding = ast_add_generated(mut ast, .Let, left_name, "", [left_type_node, left_value])
-            let right_binding = ast_add_generated(mut ast, .Let, right_name, "", [right_type_node, right_value])
-            let left_ref = ast_add_generated_leaf(mut ast, .Name, left_name)
-            let right_ref = ast_add_generated_leaf(mut ast, .Name, right_name)
-            let expression = ast_add_generated(
-                mut ast,
-                .Binary,
-                "",
-                node_op,
-                [left_ref, right_ref],
-            )
-            let block = ast_add_generated(
-                mut ast,
-                .Block,
-                "",
-                "",
-                [left_binding, right_binding, expression],
-            )
-            ast_replace_node(mut ast, node_id, block)
-            operand_materializations += 1
-            continue
-        }
-        let nested_id = if left_kind is .Binary && dataflow_is_arithmetic(left_op) {
-            left_id
-        } else if right_kind is .Binary && dataflow_is_arithmetic(right_op) {
-            right_id
-        } else {
-            std.u64.MAX
-        }
-        if nested_id == std.u64.MAX { continue }
-        let other_id = if nested_id == left_id { right_id } else { left_id }
-        // Materializing the right operand first would reverse source evaluation
-        // order. Only permit that when the left side is an inert scalar read or
-        // literal (no calls, mutations, or potentially failing arithmetic).
-        if nested_id == right_id &&
-            !dataflow_is_inert_integer_leaf(source, ast, model, left_id)
-        { continue }
-        if !dataflow_node_is_integer_expr(source, ast, model, nested_id) ||
-            !dataflow_node_is_integer_expr(source, ast, model, other_id)
-        { continue }
-        let intermediate_type = dataflow_integer_expr_type(ast, model, nested_id)
-        let peer_type = dataflow_integer_expr_type(ast, model, other_id)
-        let temporary_type = if assignment_type != "" { assignment_type.clone() }
-            else if intermediate_type != "" { intermediate_type }
-            else { peer_type.clone() }
-        if temporary_type == "" ||
-            (intermediate_type != "" && intermediate_type != temporary_type) ||
-            (peer_type != "" && peer_type != temporary_type)
-        { continue }
-        let intermediate_name = fresh_name(mut names, .Generated)
-        let intermediate_type_node = ast_add_generated_leaf(mut ast, .Type, temporary_type)
-        let nested_expression = ast_clone_flatten_expr(mut ast, nested_id)
-        let intermediate = ast_add_generated(
-            mut ast,
-            .Let,
-            intermediate_name,
-            "",
-            [intermediate_type_node, nested_expression],
-        )
-        let intermediate_ref = ast_add_generated_leaf(
-            mut ast,
-            .Name,
-            intermediate_name,
-        )
-        let other = ast_clone_flatten_expr(mut ast, other_id)
-        let outer_left = if nested_id == left_id { intermediate_ref } else { other }
-        let outer_right = if nested_id == right_id { intermediate_ref } else { other }
-        let expression = ast_add_generated(
-            mut ast,
-            .Binary,
-            "",
-            node_op,
-            [outer_left, outer_right],
-        )
-        let block = ast_add_generated(
-            mut ast,
-            .Block,
-            "",
-            "",
-            [intermediate, expression],
-        )
-        ast_replace_node(mut ast, node_id, block)
-        dependency_materializations += 1
-    }
-    let output = generate_validated_source(ast, false)?
-    (output, operand_materializations, dependency_materializations)
 }

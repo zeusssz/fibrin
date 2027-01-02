@@ -1,0 +1,971 @@
+namespace fibrin
+
+priv fn vm_emit(
+    mut program: VmProgram,
+    opcode: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> u64 {
+    let id = program.instructions.len()
+    program.instructions.push(VmInstruction { opcode, a, b, c })
+    id
+}
+
+priv fn vm_new_register(mut program: VmProgram) -> u64 {
+    let register = program.register_count
+    program.register_count += 1
+    register
+}
+
+priv fn vm_patch_b(mut program: VmProgram, instruction: u64, target: u64) {
+    program.instructions[instruction].b = target
+}
+
+priv fn vm_patch_a(mut program: VmProgram, instruction: u64, target: u64) {
+    program.instructions[instruction].a = target
+}
+
+priv fn vm_symbol_for_node(model: SemanticModel, node_id: u64) -> u64 {
+    for reference in model.references {
+        if reference.node == node_id { return reference.symbol }
+    }
+    std.u64.MAX
+}
+
+priv fn vm_register_for_name(
+    model: SemanticModel,
+    program: VmProgram,
+    node_id: u64,
+) -> u64 {
+    let symbol = vm_symbol_for_node(model, node_id)
+    if symbol == std.u64.MAX || symbol >= program.symbol_registers.len() {
+        return std.u64.MAX
+    }
+    program.symbol_registers[symbol]
+}
+
+priv fn vm_emit_local_load(
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) -> u64 {
+    let source = vm_register_for_name(model, program, node_id)
+    if source == std.u64.MAX {
+        program.reason = "name reference has no scalar VM register"
+        return 0
+    }
+    let destination = vm_new_register(mut program)
+    let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), destination, source, 0)
+    destination
+}
+
+priv fn vm_compile_expression_block(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) -> u64 {
+    let block = ast.nodes[node_id]
+    if !(block.kind is .Block) || block.children.len() == 0 {
+        program.reason = "value block is empty or malformed"
+        return 0
+    }
+    for i in 0..block.children.len() - 1 {
+        vm_compile_statement(ast, model, mut program, block.children[i])
+    }
+    vm_compile_expression(ast, model, mut program, block.children[block.children.len() - 1])
+}
+
+priv fn vm_compile_if_expression(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) -> u64 {
+    let node = ast.nodes[node_id]
+    if node.children.len() != 3 {
+        program.reason = "conditional expression requires an else branch"
+        return 0
+    }
+    let condition = vm_compile_expression(ast, model, mut program, node.children[0])
+    let result = vm_new_register(mut program)
+    let branch = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump_false(), condition, 0, 0)
+    let then_value = vm_compile_expression(ast, model, mut program, node.children[1])
+    let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), result, then_value, 0)
+    let jump = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), 0, 0, 0)
+    vm_patch_b(mut program, branch, program.instructions.len())
+    let else_value = vm_compile_expression(ast, model, mut program, node.children[2])
+    let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), result, else_value, 0)
+    vm_patch_a(mut program, jump, program.instructions.len())
+    result
+}
+
+priv fn vm_compile_boolean_binary(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node: AstNode,
+) -> u64 {
+    let left_id = node.children[0]
+    let right_id = node.children[1]
+    let left_kind = ast.nodes[left_id].kind
+    let right_kind = ast.nodes[right_id].kind
+    if (left_kind is .Name || left_kind is .Boolean) &&
+        (right_kind is .Name || right_kind is .Boolean)
+    {
+        let left = vm_compile_expression(ast, model, mut program, left_id)
+        let right = vm_compile_expression(ast, model, mut program, right_id)
+        let result = vm_new_register(mut program)
+        let opcode = if node.op == "&&" { fibrin.modules.vm.vm_opcode_and() } else { fibrin.modules.vm.vm_opcode_or() }
+        let _ = vm_emit(mut program, opcode, result, left, right)
+        return result
+    }
+    let left = vm_compile_expression(ast, model, mut program, left_id)
+    let result = vm_new_register(mut program)
+    if node.op == "&&" {
+        let false_branch = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump_false(), left, 0, 0)
+        let right = vm_compile_expression(ast, model, mut program, right_id)
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), result, right, 0)
+        let end_jump = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), 0, 0, 0)
+        vm_patch_b(mut program, false_branch, program.instructions.len())
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), result, 0, 0)
+        vm_patch_a(mut program, end_jump, program.instructions.len())
+    } else {
+        let right_branch = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump_false(), left, 0, 0)
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), result, 1, 0)
+        let end_jump = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), 0, 0, 0)
+        vm_patch_b(mut program, right_branch, program.instructions.len())
+        let right = vm_compile_expression(ast, model, mut program, right_id)
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), result, right, 0)
+        vm_patch_a(mut program, end_jump, program.instructions.len())
+    }
+    result
+}
+
+priv fn vm_return_is_tail_value(ast: Ast, return_node: u64, body: u64) -> bool {
+    let current = return_node
+    while current != body {
+        if current >= ast.nodes.len() { return false }
+        let parent_id = ast.nodes[current].parent
+        if parent_id == std.u64.MAX || parent_id >= ast.nodes.len() { return false }
+        let parent = ast.nodes[parent_id]
+        if parent.kind is .Block {
+            if parent.children.len() == 0u64 ||
+                parent.children[parent.children.len() - 1u64] != current
+            { return false }
+            current = parent_id
+            continue
+        }
+        if parent.kind is .If {
+            if parent.children.len() < 2u64 || parent.children[1] != current &&
+                (parent.children.len() < 3u64 || parent.children[2] != current)
+            { return false }
+            current = parent_id
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn vm_compile_inline_call(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) -> u64 {
+    let call = ast.nodes[node_id]
+    if call.children.len() == 0u64 {
+        program.reason = "call has no callee"
+        return 0u64
+    }
+    let callee_node = call.children[0]
+    if !(ast.nodes[callee_node].kind is .Name) {
+        program.reason = "only resolved private function calls can be inlined"
+        return 0u64
+    }
+    let function_symbol = vm_symbol_for_node(model, callee_node)
+    if function_symbol == std.u64.MAX || function_symbol >= model.symbols.len() ||
+        !(model.symbols[function_symbol].kind is .Function)
+    {
+        program.reason = "call target is not a resolved source function"
+        return 0u64
+    }
+    let target = model.symbols[function_symbol].declaration
+    for active in program.inline_stack {
+        if active == target {
+            program.reason = "recursive private calls cannot be statically inlined"
+            return 0u64
+        }
+    }
+    let target_reason = vm_eligibility_reason(ast, model, target)
+    if target_reason != "" {
+        program.reason = "callee `${ast.nodes[target].name}` is not VM-inlineable: ${target_reason}"
+        return 0u64
+    }
+    let target_body = vm_function_body(ast, target)
+    if target_body == std.u64.MAX || ast.nodes[target_body].children.len() == 0u64 {
+        program.reason = "inline callee has no value-producing body"
+        return 0u64
+    }
+    for candidate in 0..ast.nodes.len() {
+        let child = ast.nodes[candidate]
+        if !(child.kind is .Return) || child.span.lo < ast.nodes[target].span.lo ||
+            child.span.hi > ast.nodes[target].span.hi
+        { continue }
+        if !vm_return_is_tail_value(ast, candidate, target_body) {
+            program.reason = "inline callee contains a non-tail return"
+            return 0u64
+        }
+    }
+    let parameters: Vec<u64> = []
+    for child in ast.nodes[target].children {
+        if ast.nodes[child].kind is .Parameter { parameters.push(child) }
+    }
+    if call.children.len() - 1u64 != parameters.len() {
+        program.reason = "inline call argument count does not match the private callee"
+        return 0u64
+    }
+    let argument_registers: Vec<u64> = []
+    let argument_offsets: Vec<u64> = []
+    let parameter_widths: Vec<u64> = []
+    for argument_index in 0..parameters.len() {
+        let parameter = parameters[argument_index]
+        let parameter_type = vm_declaration_type(ast, parameter)
+        let width = vm_parameter_width(ast, target, parameter)
+        let argument_id = call.children[argument_index + 1u64]
+        let argument = ast.nodes[argument_id]
+        argument_offsets.push(argument_registers.len())
+        parameter_widths.push(width)
+        if vm_scalar_type(parameter_type) {
+            argument_registers.push(
+                vm_compile_expression(ast, model, mut program, argument_id),
+            )
+        } else if vm_tuple_scalar_width(parameter_type) > 0u64 &&
+            argument.kind is .Tuple && argument.children.len() == width
+        {
+            for component in argument.children {
+                argument_registers.push(
+                    vm_compile_expression(ast, model, mut program, component),
+                )
+            }
+        } else if vm_array_scalar_width(parameter_type) > 0u64 &&
+            argument.kind is .List && argument.children.len() == width
+        {
+            for component in argument.children {
+                argument_registers.push(
+                    vm_compile_expression(ast, model, mut program, component),
+                )
+            }
+        } else {
+            program.reason = "aggregate inline arguments must be literal tuples or fixed-size u64 arrays; struct construction is not lowered yet"
+            return 0u64
+        }
+        if program.reason != "" { return 0u64 }
+    }
+    let mapped_symbols: Vec<u64> = []
+    let previous_registers: Vec<u64> = []
+    for parameter_index in 0..parameters.len() {
+        let declaration = parameters[parameter_index]
+        let symbol = for item in model.symbols {
+            if item.declaration == declaration { break item.id }
+        } else { std.u64.MAX }
+        if symbol == std.u64.MAX || symbol >= program.symbol_registers.len() {
+            program.reason = "inline callee parameter has no semantic identity"
+            return 0u64
+        }
+        mapped_symbols.push(symbol)
+        previous_registers.push(program.symbol_registers[symbol])
+        let parameter_base = vm_new_register(mut program)
+        program.symbol_registers[symbol] = parameter_base
+        for slot in 1u64..parameter_widths[parameter_index] {
+            let _ = vm_new_register(mut program)
+        }
+        for slot in 0u64..parameter_widths[parameter_index] {
+            let destination = parameter_base + slot
+            let source_register = argument_registers[argument_offsets[parameter_index] + slot]
+            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), destination, source_register, 0u64)
+        }
+    }
+    for item in model.symbols {
+        if !(item.kind is .Local) && !(item.kind is .Pattern) { continue }
+        if ast_enclosing_function(ast, item.declaration) != target { continue }
+        if item.id >= program.symbol_registers.len() { continue }
+        mapped_symbols.push(item.id)
+        previous_registers.push(program.symbol_registers[item.id])
+        program.symbol_registers[item.id] = vm_new_register(mut program)
+    }
+    program.inline_stack.push(target)
+    let result = vm_compile_expression_block(ast, model, mut program, target_body)
+    if program.inline_stack.len() > 0u64 {
+        let _ = try { program.inline_stack.pop()? } catch {
+            std.NotFound { .. } => 0u64
+        }
+    }
+    for restore_index in 0..mapped_symbols.len() {
+        program.symbol_registers[mapped_symbols[restore_index]] = previous_registers[restore_index]
+    }
+    result
+}
+
+priv fn vm_compile_match_expression(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) -> u64 {
+    let node = ast.nodes[node_id]
+    if node.children.len() < 2u64 {
+        program.reason = "enum match requires at least one arm"
+        return 0u64
+    }
+    let scrutinee = vm_compile_expression(ast, model, mut program, node.children[0])
+    let result = vm_new_register(mut program)
+    let end_jumps: Vec<u64> = []
+    let function = ast_enclosing_function(ast, node_id)
+    for arm_index in 1u64..node.children.len() {
+        let arm = ast.nodes[node.children[arm_index]]
+        let pattern_id = arm.children[0]
+        let pattern = ast.nodes[pattern_id]
+        let pattern_text = ast.source[pattern.span.lo..pattern.span.hi].trim()
+        let branch = if pattern_text == "_" {
+            std.u64.MAX
+        } else {
+            let variant_symbol = vm_variant_symbol_for_node(model, pattern_id)
+            let tag = vm_unit_enum_variant_tag(ast, model, function, variant_symbol)
+            if tag == std.u64.MAX {
+                program.reason = "enum match arm has no unit-variant semantic binding"
+                return 0u64
+            }
+            let tag_register = vm_new_register(mut program)
+            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), tag_register, tag, 0u64)
+            let condition = vm_new_register(mut program)
+            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_eq(), condition, scrutinee, tag_register)
+            vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump_false(), condition, 0u64, 0u64)
+        }
+        let arm_value = vm_compile_expression(ast, model, mut program, arm.children[1])
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), result, arm_value, 0u64)
+        end_jumps.push(vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), 0u64, 0u64, 0u64))
+        if branch != std.u64.MAX {
+            vm_patch_b(mut program, branch, program.instructions.len())
+        }
+    }
+    let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), result, 0u64, 0u64)
+    let end = program.instructions.len()
+    for jump in end_jumps { vm_patch_a(mut program, jump, end) }
+    result
+}
+
+priv fn vm_compile_expression(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) -> u64 {
+    let node_kind = ast.nodes[node_id].kind
+    if node_kind is .Tuple {
+        if ast.nodes[node_id].children.len() != 1 {
+            program.reason = "tuple expressions require exactly one child"
+            return 0
+        }
+        return vm_compile_expression(
+            ast,
+            model,
+            mut program,
+            ast.nodes[node_id].children[0],
+        )
+    }
+    if node_kind is .Number {
+        let token_at = ast_token_index(ast, ast.nodes[node_id].span)
+        if token_at is .None {
+            program.reason = "integer literal has no source token"
+            return 0
+        }
+        let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+        if parsed is .None {
+            program.reason = "integer literal is outside the VM constant subset"
+            return 0
+        }
+        let (value, suffix) = parsed.unwrap_or((0u64, ""))
+        if suffix != "" && !vm_scalar_type(suffix) {
+            program.reason = "integer literal suffix is not supported by the VM"
+            return 0
+        }
+        let destination = vm_new_register(mut program)
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), destination, value, 0)
+        return destination
+    }
+    if node_kind is .Boolean {
+        let destination = vm_new_register(mut program)
+        let value = if ast.nodes[node_id].name == "true" { 1u64 } else { 0u64 }
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), destination, value, 0)
+        return destination
+    }
+    if node_kind is .Member &&
+        vm_is_unit_enum_variant_member(ast, model, ast_enclosing_function(ast, node_id), node_id)
+    {
+        let function = ast_enclosing_function(ast, node_id)
+        let variant_symbol = vm_variant_symbol_for_node(model, node_id)
+        let tag = vm_unit_enum_variant_tag(ast, model, function, variant_symbol)
+        let destination = vm_new_register(mut program)
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), destination, tag, 0u64)
+        return destination
+    }
+    if node_kind is .Member || node_kind is .Index {
+        let function = ast_enclosing_function(ast, node_id)
+        let source_register = vm_aggregate_access_register(ast, model, program, function, node_id)
+        if source_register == std.u64.MAX {
+            program.reason = "aggregate access has no flattened scalar parameter slot"
+            return 0u64
+        }
+        let destination = vm_new_register(mut program)
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), destination, source_register, 0u64)
+        return destination
+    }
+    if node_kind is .Match {
+        return vm_compile_match_expression(ast, model, mut program, node_id)
+    }
+    if node_kind is .Name {
+        let symbol = vm_symbol_for_node(model, node_id)
+        let constant_symbol = if symbol != std.u64.MAX && symbol < model.symbols.len() {
+            if model.symbols[symbol].kind is .Constant { symbol } else { std.u64.MAX }
+        } else {
+            vm_constant_symbol_for_node(ast, model, node_id)
+        }
+        if constant_symbol != std.u64.MAX {
+            let declaration = model.symbols[constant_symbol].declaration
+            let constant_type = vm_declaration_type(ast, declaration)
+            let value: Option<u64> = if vm_is_signed_integer(constant_type) {
+                vm_constant_i64_bits_value(ast, model, node_id, 0u64)
+            } else if vm_integer_width_bits(constant_type) > 0u64 {
+                vm_constant_u64_value(ast, model, node_id, 0u64)
+            } else {
+                .None
+            }
+            if value is .None {
+                program.reason = "referenced constant is not a safely foldable u64 or i64 expression"
+                return 0u64
+            }
+            let destination = vm_new_register(mut program)
+            let _ = vm_emit(
+                mut program, fibrin.modules.vm.vm_opcode_load_const(), destination, value.unwrap_or(0u64), 0u64,
+            )
+            return destination
+        }
+        return vm_emit_local_load(model, mut program, node_id)
+    }
+    if node_kind is .Call {
+        return vm_compile_inline_call(ast, model, mut program, node_id)
+    }
+    if node_kind is .Block {
+        return vm_compile_expression_block(ast, model, mut program, node_id)
+    }
+    if node_kind is .Loop {
+        return vm_compile_loop_expression(ast, model, mut program, node_id)
+    }
+    if node_kind is .If {
+        return vm_compile_if_expression(ast, model, mut program, node_id)
+    }
+    if node_kind is .Return {
+        if ast.nodes[node_id].children.len() != 1 {
+            program.reason = "return requires one scalar value"
+            return 0
+        }
+        let value = vm_compile_expression(
+            ast,
+            model,
+            mut program,
+            ast.nodes[node_id].children[0],
+        )
+        if program.inline_stack.len() <= 1u64 {
+            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_return(), value, 0, 0)
+        }
+        return value
+    }
+    if node_kind is .Unary {
+        if ast.nodes[node_id].children.len() != 1 {
+            program.reason = "unsupported unary expression"
+            return 0
+        }
+        let child = ast.nodes[node_id].children[0]
+        let operand_type = vm_inferred_expression_type(ast, model, child)
+        if ast.nodes[node_id].op == "!" && operand_type == "bool" {
+            let operand = vm_compile_expression(ast, model, mut program, child)
+            let destination = vm_new_register(mut program)
+            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_not(), destination, operand, 0)
+            return destination
+        }
+        if ast.nodes[node_id].op == "-" && vm_is_signed_integer(operand_type) {
+            if ast.nodes[child].kind is .Number {
+                let token_at = ast_token_index(ast, ast.nodes[child].span)
+                if token_at is .Some {
+                    let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+                    if parsed is .Some {
+                        let (literal, suffix) = parsed.unwrap_or((0u64, ""))
+                        if suffix == "i64" && literal == 9223372036854775808u64 {
+                            let destination = vm_new_register(mut program)
+                            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), destination, literal, 0u64)
+                            return destination
+                        }
+                    }
+                }
+            }
+            let operand = vm_compile_expression(ast, model, mut program, child)
+            let destination = vm_new_register(mut program)
+            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_signed_neg(), destination, operand, 0u64)
+            vm_emit_integer_width_check(mut program, destination, vm_inferred_expression_type(ast, model, node_id))
+            return destination
+        }
+        program.reason = "unsupported unary expression"
+        return 0
+    }
+    if node_kind is .Binary {
+        let node = ast.nodes[node_id]
+        if node.children.len() != 2 {
+            program.reason = "binary expression requires two operands"
+            return 0
+        }
+        if node.op == "&&" || node.op == "||" {
+            return vm_compile_boolean_binary(ast, model, mut program, node)
+        }
+        let left_type = vm_inferred_expression_type(ast, model, node.children[0])
+        let right_type = vm_inferred_expression_type(ast, model, node.children[1])
+        let signed = vm_is_signed_integer(left_type) ||
+            (left_type == "" && vm_is_signed_integer(right_type))
+        let left = vm_compile_expression(ast, model, mut program, node.children[0])
+        let right = vm_compile_expression(ast, model, mut program, node.children[1])
+        let opcode = if node.op == "+" && signed { fibrin.modules.vm.vm_opcode_signed_add() }
+            else if node.op == "-" && signed { fibrin.modules.vm.vm_opcode_signed_sub() }
+            else if node.op == "*" && signed { fibrin.modules.vm.vm_opcode_signed_mul() }
+            else if node.op == "/" && signed { fibrin.modules.vm.vm_opcode_signed_div() }
+            else if node.op == "%" && signed { fibrin.modules.vm.vm_opcode_signed_rem() }
+            else if node.op == "+" { fibrin.modules.vm.vm_opcode_add() }
+            else if node.op == "-" { fibrin.modules.vm.vm_opcode_sub() }
+            else if node.op == "*" { fibrin.modules.vm.vm_opcode_mul() }
+            else if node.op == "/" { fibrin.modules.vm.vm_opcode_div() }
+            else if node.op == "%" { fibrin.modules.vm.vm_opcode_rem() }
+            else if node.op == "^" { fibrin.modules.vm.vm_opcode_bit_xor() }
+            else if node.op == "&" { fibrin.modules.vm.vm_opcode_bit_and() }
+            else if node.op == "|" { fibrin.modules.vm.vm_opcode_bit_or() }
+            else if node.op == "<<" && signed { fibrin.modules.vm.vm_opcode_signed_shift_left() }
+            else if node.op == "<<" { fibrin.modules.vm.vm_opcode_shift_left() }
+            else if node.op == ">>" && signed { fibrin.modules.vm.vm_opcode_signed_shift_right() }
+            else if node.op == ">>" { fibrin.modules.vm.vm_opcode_shift_right() }
+            else if node.op == "==" { fibrin.modules.vm.vm_opcode_eq() }
+            else if node.op == "!=" { fibrin.modules.vm.vm_opcode_ne() }
+            else if node.op == "<" && signed { fibrin.modules.vm.vm_opcode_signed_lt() }
+            else if node.op == "<=" && signed { fibrin.modules.vm.vm_opcode_signed_le() }
+            else if node.op == ">" && signed { fibrin.modules.vm.vm_opcode_signed_gt() }
+            else if node.op == ">=" && signed { fibrin.modules.vm.vm_opcode_signed_ge() }
+            else if node.op == "<" { fibrin.modules.vm.vm_opcode_lt() }
+            else if node.op == "<=" { fibrin.modules.vm.vm_opcode_le() }
+            else if node.op == ">" { fibrin.modules.vm.vm_opcode_gt() }
+            else if node.op == ">=" { fibrin.modules.vm.vm_opcode_ge() }
+            else {
+                program.reason = "unsupported binary expression"
+                return 0
+            }
+        let destination = vm_new_register(mut program)
+        let _ = vm_emit(mut program, opcode, destination, left, right)
+        let result_type = vm_inferred_expression_type(ast, model, node_id)
+        vm_emit_integer_width_check(mut program, destination, result_type)
+        return destination
+    }
+    let node = ast.nodes[node_id]
+    let preview = ast.source[node.span.lo..node.span.hi]
+    program.reason = "expression node ${ast_kind_name(node_kind)} is not supported by the VM translator: ${preview}"
+    0
+}
+
+priv fn vm_compile_loop_expression(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) -> u64 {
+    let node = ast.nodes[node_id]
+    if node.children.len() == 0u64 {
+        program.reason = "loop has no body"
+        return 0u64
+    }
+    let body_id = node.children[node.children.len() - 1u64]
+    if !(ast.nodes[body_id].kind is .Block) {
+        program.reason = "loop body is not a block"
+        return 0u64
+    }
+    let state_registers: Vec<u64> = []
+    for state_index in 0..node.children.len() - 1u64 {
+        let declaration_id = node.children[state_index]
+        let declaration = ast.nodes[declaration_id]
+        let symbol = for candidate in model.symbols {
+            if candidate.declaration == declaration_id { break candidate.id }
+        } else { std.u64.MAX }
+        let initializer = for child in declaration.children {
+            if !(ast.nodes[child].kind is .Type) { break child }
+        } else { std.u64.MAX }
+        if symbol == std.u64.MAX || symbol >= program.symbol_registers.len() ||
+            program.symbol_registers[symbol] == std.u64.MAX || initializer == std.u64.MAX
+        {
+            program.reason = "stateful loop binding has no typed storage or initializer"
+            return 0u64
+        }
+        let value = vm_compile_expression(ast, model, mut program, initializer)
+        let _ = vm_emit(
+            mut program,
+            fibrin.modules.vm.vm_opcode_store_local(),
+            program.symbol_registers[symbol],
+            value,
+            0u64,
+        )
+        state_registers.push(program.symbol_registers[symbol])
+    }
+    let result = vm_new_register(mut program)
+    let loop_start = program.instructions.len()
+    program.loop_contexts.push(VmLoopContext {
+        continue_target: loop_start,
+        result_register: result,
+        continue_patches: [],
+        break_patches: [],
+        state_registers,
+    })
+    vm_compile_statement_block(ast, model, mut program, body_id)
+    let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), loop_start, 0u64, 0u64)
+    let loop_end = program.instructions.len()
+    let context_index = program.loop_contexts.len() - 1u64
+    let break_patches = program.loop_contexts[context_index].break_patches.clone()
+    for patch in break_patches { vm_patch_a(mut program, patch, loop_end) }
+    let _ = try { program.loop_contexts.pop()? } catch {
+        std.NotFound { .. } => VmLoopContext { continue_target: 0u64, result_register: std.u64.MAX, continue_patches: [], break_patches: [], state_registers: [] }
+    }
+    result
+}
+
+priv fn vm_compile_statement_block(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) {
+    for child in ast.nodes[node_id].children {
+        vm_compile_statement(ast, model, mut program, child)
+    }
+}
+
+priv fn vm_compile_if_statement(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) {
+    let node = ast.nodes[node_id]
+    if node.children.len() != 2u64 && node.children.len() != 3u64 {
+        program.reason = "statement conditional must have a condition, then branch, and optional else branch"
+        return
+    }
+    let condition = vm_compile_expression(ast, model, mut program, node.children[0])
+    let else_branch = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump_false(), condition, 0u64, 0u64)
+    vm_compile_statement(ast, model, mut program, node.children[1])
+    if node.children.len() == 3u64 {
+        let end_branch = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), 0u64, 0u64, 0u64)
+        vm_patch_b(mut program, else_branch, program.instructions.len())
+        vm_compile_statement(ast, model, mut program, node.children[2])
+        vm_patch_a(mut program, end_branch, program.instructions.len())
+    } else {
+        vm_patch_b(mut program, else_branch, program.instructions.len())
+    }
+}
+
+priv fn vm_compile_while_statement(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) {
+    let node = ast.nodes[node_id]
+    if node.children.len() != 2 {
+        program.reason = "malformed while loop"
+        return
+    }
+    let loop_start = program.instructions.len()
+    let condition = vm_compile_expression(ast, model, mut program, node.children[0])
+    let exit_branch = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump_false(), condition, 0, 0)
+    program.loop_contexts.push(VmLoopContext {
+        continue_target: loop_start,
+        result_register: std.u64.MAX,
+        continue_patches: [],
+        break_patches: [],
+        state_registers: [],
+    })
+    vm_compile_statement_block(ast, model, mut program, node.children[1])
+    let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), loop_start, 0, 0)
+    let loop_end = program.instructions.len()
+    vm_patch_b(mut program, exit_branch, loop_end)
+    let context_index = program.loop_contexts.len() - 1u64
+    let break_patches = program.loop_contexts[context_index].break_patches.clone()
+    for patch in break_patches { vm_patch_a(mut program, patch, loop_end) }
+    let _ = try { program.loop_contexts.pop()? } catch {
+        std.NotFound { .. } => VmLoopContext { continue_target: 0u64, result_register: std.u64.MAX, continue_patches: [], break_patches: [], state_registers: [] }
+    }
+}
+
+priv fn vm_compile_for_statement(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) {
+    let node = ast.nodes[node_id]
+    if node.children.len() != 3u64 {
+        program.reason = "for loop requires a binding, range and body"
+        return
+    }
+    let pattern_id = node.children[0]
+    let range = ast.nodes[node.children[1]]
+    if !(range.kind is .Binary) || range.op != ".." || range.children.len() != 2u64 {
+        program.reason = "only exclusive ranges are virtualized"
+        return
+    }
+    let range_type = vm_for_pattern_type(ast, model, pattern_id)
+    if range_type == "" {
+        program.reason = "for loop range has no supported integer type"
+        return
+    }
+    let start_value = vm_compile_expression(ast, model, mut program, range.children[0])
+    let end_value = vm_compile_expression(ast, model, mut program, range.children[1])
+    let pattern_symbol = for symbol in model.symbols {
+        if symbol.declaration == pattern_id { break symbol.id }
+    } else { std.u64.MAX }
+    if pattern_symbol == std.u64.MAX || pattern_symbol >= program.symbol_registers.len() {
+        program.reason = "for-loop binding has no resolved VM register"
+        return
+    }
+    let pattern_register = program.symbol_registers[pattern_symbol]
+    if pattern_register == std.u64.MAX {
+        program.reason = "for-loop binding has no allocated VM register"
+        return
+    }
+    let _ = vm_emit(
+        mut program,
+        fibrin.modules.vm.vm_opcode_store_local(),
+        pattern_register,
+        start_value,
+        0u64,
+    )
+    let loop_start = program.instructions.len()
+    let current_value = vm_new_register(mut program)
+    let _ = vm_emit(
+        mut program,
+        fibrin.modules.vm.vm_opcode_load_local(),
+        current_value,
+        pattern_register,
+        0u64,
+    )
+    let condition = vm_new_register(mut program)
+    let _ = vm_emit(
+        mut program,
+        if range_type == "i64" { fibrin.modules.vm.vm_opcode_signed_lt() } else { fibrin.modules.vm.vm_opcode_lt() },
+        condition,
+        current_value,
+        end_value,
+    )
+    let exit = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump_false(), condition, 0u64, 0u64)
+    program.loop_contexts.push(VmLoopContext {
+        continue_target: std.u64.MAX,
+        result_register: std.u64.MAX,
+        continue_patches: [],
+        break_patches: [],
+        state_registers: [],
+    })
+    vm_compile_statement_block(ast, model, mut program, node.children[2])
+    let increment_start = program.instructions.len()
+    let context_index = program.loop_contexts.len() - 1u64
+    let continue_patches = program.loop_contexts[context_index].continue_patches.clone()
+    for patch in continue_patches { vm_patch_a(mut program, patch, increment_start) }
+    let one = vm_new_register(mut program)
+    let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_const(), one, 1u64, 0u64)
+    let next_value = vm_new_register(mut program)
+    let _ = vm_emit(
+        mut program,
+        if range_type == "i64" { fibrin.modules.vm.vm_opcode_signed_add() } else { fibrin.modules.vm.vm_opcode_add() },
+        next_value,
+        current_value,
+        one,
+    )
+    let _ = vm_emit(
+        mut program,
+        fibrin.modules.vm.vm_opcode_store_local(),
+        pattern_register,
+        next_value,
+        0u64,
+    )
+    let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), loop_start, 0u64, 0u64)
+    let loop_end = program.instructions.len()
+    vm_patch_b(mut program, exit, loop_end)
+    let break_patches = program.loop_contexts[context_index].break_patches.clone()
+    for patch in break_patches { vm_patch_a(mut program, patch, loop_end) }
+    let _ = try { program.loop_contexts.pop()? } catch {
+        std.NotFound { .. } => VmLoopContext { continue_target: 0u64, result_register: std.u64.MAX, continue_patches: [], break_patches: [], state_registers: [] }
+    }
+}
+
+priv fn vm_compile_statement(
+    ast: Ast,
+    model: SemanticModel,
+    mut program: VmProgram,
+    node_id: u64,
+) {
+    let node_kind = ast.nodes[node_id].kind
+    if node_kind is .Block {
+        vm_compile_statement_block(ast, model, mut program, node_id)
+        return
+    }
+    if node_kind is .Let {
+        let target_symbol = for symbol in model.symbols {
+            if symbol.declaration == node_id { break symbol.id }
+        } else { std.u64.MAX }
+        let initializer = for child in ast.nodes[node_id].children {
+            if !(ast.nodes[child].kind is .Type) { break child }
+        } else { std.u64.MAX }
+        if target_symbol == std.u64.MAX || initializer == std.u64.MAX ||
+            target_symbol >= program.symbol_registers.len() ||
+            program.symbol_registers[target_symbol] == std.u64.MAX
+        {
+            program.reason = "local declaration has no typed VM storage"
+            return
+        }
+        let value = vm_compile_expression(ast, model, mut program, initializer)
+        let _ = vm_emit(
+            mut program,
+            fibrin.modules.vm.vm_opcode_store_local(),
+            program.symbol_registers[target_symbol],
+            value,
+            0,
+        )
+        vm_emit_integer_width_check(
+            mut program,
+            program.symbol_registers[target_symbol],
+            vm_inferred_declaration_type(ast, model, node_id),
+        )
+        return
+    }
+    if node_kind is .If {
+        vm_compile_if_statement(ast, model, mut program, node_id)
+        return
+    }
+    if node_kind is .While {
+        vm_compile_while_statement(ast, model, mut program, node_id)
+        return
+    }
+    if node_kind is .For {
+        vm_compile_for_statement(ast, model, mut program, node_id)
+        return
+    }
+    if node_kind is .Loop {
+        let _ = vm_compile_loop_expression(ast, model, mut program, node_id)
+        return
+    }
+    if node_kind is .Break {
+        if program.loop_contexts.len() == 0u64 {
+            program.reason = "break appears outside a supported loop"
+            return
+        }
+        let context_index = program.loop_contexts.len() - 1u64
+        let result_register = program.loop_contexts[context_index].result_register
+        if ast.nodes[node_id].children.len() > 0u64 {
+            if result_register == std.u64.MAX || ast.nodes[node_id].children.len() != 1u64 {
+                program.reason = "value-producing break requires a scalar loop expression"
+                return
+            }
+            let value = vm_compile_expression(ast, model, mut program, ast.nodes[node_id].children[0])
+            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_load_local(), result_register, value, 0u64)
+        }
+        let branch = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), 0u64, 0u64, 0u64)
+        program.loop_contexts[context_index].break_patches.push(branch)
+        return
+    }
+    if node_kind is .Continue {
+        if program.loop_contexts.len() == 0u64 {
+            program.reason = "continue appears outside a supported loop"
+            return
+        }
+        let context_index = program.loop_contexts.len() - 1u64
+        let continue_target = program.loop_contexts[context_index].continue_target
+        let state_registers = program.loop_contexts[context_index].state_registers.clone()
+        if ast.nodes[node_id].children.len() > 0u64 {
+            if state_registers.len() == 0u64 || ast.nodes[node_id].children.len() != 1u64 {
+                program.reason = "continue state values require a stateful loop"
+                return
+            }
+            let values_node_id = ast.nodes[node_id].children[0]
+            let values_node = ast.nodes[values_node_id]
+            let value_nodes: Vec<u64> = if values_node.kind is .Tuple {
+                values_node.children.clone()
+            } else { [values_node_id] }
+            if value_nodes.len() != state_registers.len() {
+                program.reason = "continue state value count does not match loop bindings"
+                return
+            }
+            let next_values: Vec<u64> = []
+            for value_node in value_nodes {
+                next_values.push(vm_compile_expression(ast, model, mut program, value_node))
+            }
+            for state_index in 0..state_registers.len() {
+                let _ = vm_emit(
+                    mut program,
+                    fibrin.modules.vm.vm_opcode_store_local(),
+                    state_registers[state_index],
+                    next_values[state_index],
+                    0u64,
+                )
+            }
+        } else if state_registers.len() > 0u64 {
+            program.reason = "stateful loop continue must supply every next-state value"
+            return
+        }
+        if continue_target == std.u64.MAX {
+            let branch = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), 0u64, 0u64, 0u64)
+            program.loop_contexts[context_index].continue_patches.push(branch)
+        } else {
+            let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_jump(), continue_target, 0u64, 0u64)
+        }
+        return
+    }
+    if node_kind is .Return {
+        let _ = vm_compile_expression(ast, model, mut program, node_id)
+        return
+    }
+    if node_kind is .Binary && ast.nodes[node_id].op == "=" &&
+        ast.nodes[node_id].children.len() == 2
+    {
+        let left = ast.nodes[node_id].children[0]
+        let register = vm_register_for_name(model, program, left)
+        if register == std.u64.MAX {
+            program.reason = "assignment target has no VM local register"
+            return
+        }
+        let value_node = ast.nodes[node_id].children[1]
+        let target_symbol = vm_symbol_for_node(model, left)
+        let target_type = if target_symbol < model.symbols.len() {
+            vm_inferred_declaration_type(ast, model, model.symbols[target_symbol].declaration)
+        } else { "" }
+        let value = ast.nodes[value_node]
+        if value.kind is .Binary && value.children.len() == 2u64 &&
+            ast.nodes[value.children[0]].kind is .Name &&
+            vm_symbol_for_node(model, value.children[0]) == target_symbol
+        {
+            let update_opcode = fibrin.modules.vm.vm_update_opcode(value.op, target_type)
+            if update_opcode != std.u64.MAX {
+                let operand = vm_compile_expression(ast, model, mut program, value.children[1])
+                let _ = vm_emit(mut program, update_opcode, register, operand, 0u64)
+                vm_emit_integer_width_check(mut program, register, target_type)
+                return
+            }
+        }
+        let computed = vm_compile_expression(ast, model, mut program, value_node)
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_store_local(), register, computed, 0u64)
+        vm_emit_integer_width_check(mut program, register, target_type)
+        return
+    }
+    let _ = vm_compile_expression(ast, model, mut program, node_id)
+}

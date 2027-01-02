@@ -1,0 +1,390 @@
+namespace fibrin
+
+pub fn semantic_inferred_declaration_type(
+    ast: Ast,
+    model: SemanticModel,
+    declaration: u64,
+) -> str {
+    if declaration >= ast.nodes.len() { return "" }
+    let node = ast.nodes[declaration]
+    for child in node.children {
+        if ast.nodes[child].kind is .Type {
+            return ast.nodes[child].name.clone()
+        }
+    }
+    if node.kind is .Let {
+        let initializer = for child in node.children {
+            if !(ast.nodes[child].kind is .Type) { break child }
+        } else { std.u64.MAX }
+        if initializer != std.u64.MAX {
+            return semantic_inferred_expression_type(ast, model, initializer)
+        }
+        return ""
+    }
+    if node.kind is .Pattern {
+        let parent = node.parent
+        if parent == std.u64.MAX || parent >= ast.nodes.len() { return "" }
+        let loop_node = ast.nodes[parent]
+        if !(loop_node.kind is .For) || loop_node.children.len() != 3u64 ||
+            loop_node.children[0] != declaration
+        { return "" }
+        let range = ast.nodes[loop_node.children[1]]
+        if !(range.kind is .Binary) || range.op != ".." || range.children.len() != 2u64 {
+            return ""
+        }
+        let start = range.children[0]
+        let end = range.children[1]
+        let start_type = semantic_inferred_expression_type(ast, model, start)
+        let end_type = semantic_inferred_expression_type(ast, model, end)
+        if start_type != "" && start_type == end_type { return start_type }
+        if semantic_unsuffixed_integer_literal(ast, start) &&
+            semantic_is_integer_type_name(end_type) { return end_type }
+        if semantic_unsuffixed_integer_literal(ast, end) &&
+            semantic_is_integer_type_name(start_type) { return start_type }
+    }
+    ""
+}
+
+priv fn semantic_is_integer_type_name(name: str) -> bool {
+    name == "u8" || name == "u16" || name == "u32" || name == "u64" ||
+        name == "i8" || name == "i16" || name == "i32" || name == "i64"
+}
+
+priv fn semantic_unsuffixed_integer_literal(ast: Ast, node_id: u64) -> bool {
+    if node_id >= ast.nodes.len() || !(ast.nodes[node_id].kind is .Number) { return false }
+    let token_at = ast_token_index(ast, ast.nodes[node_id].span)
+    if token_at is .None { return false }
+    let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+    if parsed is .None { return false }
+    let (_, suffix) = parsed.unwrap_or((0u64, ""))
+    suffix == ""
+}
+
+priv fn semantic_function_return_type(ast: Ast, function: u64) -> str {
+    if function >= ast.nodes.len() || !(ast.nodes[function].kind is .Function) { return "" }
+    let body = std.u64.MAX
+    for child in ast.nodes[function].children {
+        if ast.nodes[child].kind is .Block { body = child; break }
+    }
+    if body == std.u64.MAX { return "" }
+    let name_end = ast.nodes[function].name_span.hi
+    let body_lo = ast.nodes[body].span.lo
+    let params_open = for token_index in 0..ast.tokens.len() {
+        let token = ast.tokens[token_index]
+        if token.lo >= name_end && token.hi < body_lo && token_text(ast.source, token) == "(" {
+            break token_index
+        }
+    } else { std.u64.MAX }
+    if params_open == std.u64.MAX || params_open >= ast.pairs.len() { return "" }
+    let params_close = ast.pairs[params_open]
+    if params_close == std.u64.MAX || params_close >= ast.tokens.len() { return "" }
+    for token_index in params_close + 1u64..ast.tokens.len() {
+        let token = ast.tokens[token_index]
+        if token.lo >= body_lo { break }
+        if token_text(ast.source, token) == "->" && token_index + 1u64 < ast.tokens.len() {
+            return token_text(ast.source, ast.tokens[token_index + 1u64]).to_owned()
+        }
+    }
+    ""
+}
+
+priv fn semantic_inferred_call_type(ast: Ast, model: SemanticModel, node_id: u64) -> str {
+    let call = ast.nodes[node_id]
+    if call.children.len() == 0u64 { return "" }
+    let callee = call.children[0]
+    if !(ast.nodes[callee].kind is .Name) { return "" }
+    for reference in model.references {
+        if reference.node != callee || reference.symbol >= model.symbols.len() { continue }
+        let symbol = model.symbols[reference.symbol]
+        if !(symbol.kind is .Function) { return "" }
+        return semantic_function_return_type(ast, symbol.declaration)
+    }
+    ""
+}
+
+pub fn semantic_inferred_expression_type(
+    ast: Ast,
+    model: SemanticModel,
+    node_id: u64,
+) -> str {
+    if node_id >= ast.nodes.len() { return "" }
+    let node = ast.nodes[node_id]
+    if node.kind is .Tuple {
+        if node.children.len() == 1u64 {
+            return semantic_inferred_expression_type(ast, model, node.children[0])
+        }
+        return ""
+    }
+    if node.kind is .Number {
+        let token_at = ast_token_index(ast, node.span)
+        if token_at is .None { return "" }
+        let parsed = parse_integer_literal(ast.source, ast.tokens[token_at.unwrap_or(0)])
+        if parsed is .None { return "" }
+        let (_, suffix) = parsed.unwrap_or((0u64, ""))
+        return suffix
+    }
+    if node.kind is .Boolean { return "bool" }
+    if node.kind is .Name {
+        for reference in model.references {
+            if reference.node == node_id {
+                return semantic_inferred_declaration_type(
+                    ast, model, model.symbols[reference.symbol].declaration,
+                )
+            }
+        }
+        return ""
+    }
+    if node.kind is .Call {
+        return semantic_inferred_call_type(ast, model, node_id)
+    }
+    if node.kind is .Member {
+        let symbol = semantic_reference_for_node(model, node_id)
+        if symbol != std.u64.MAX && symbol < model.symbols.len() {
+            let member = model.symbols[symbol]
+            if member.kind is .Variant {
+                let owner = ast.nodes[member.declaration].parent
+                if owner != std.u64.MAX && owner < ast.nodes.len() {
+                    return ast.nodes[owner].name.clone()
+                }
+            } else if member.kind is .Field {
+                return semantic_inferred_declaration_type(ast, model, member.declaration)
+            }
+        }
+        return ""
+    }
+    if node.kind is .Unary {
+        if node.children.len() != 1u64 { return "" }
+        let operand_type = semantic_inferred_expression_type(ast, model, node.children[0])
+        if node.op == "!" && operand_type == "bool" { return "bool" }
+        if node.op == "-" && (operand_type == "i8" || operand_type == "i16" ||
+            operand_type == "i32" || operand_type == "i64" || operand_type == "f32" ||
+            operand_type == "f64") { return operand_type }
+        return ""
+    }
+    if node.kind is .Binary && node.children.len() == 2u64 {
+        let left_node = node.children[0]
+        let right_node = node.children[1]
+        let left_type = semantic_inferred_expression_type(ast, model, left_node)
+        let right_type = semantic_inferred_expression_type(ast, model, right_node)
+        if left_type == "" && semantic_unsuffixed_integer_literal(ast, left_node) &&
+            semantic_is_integer_type_name(right_type)
+        { left_type = right_type.clone() }
+        if right_type == "" && semantic_unsuffixed_integer_literal(ast, right_node) &&
+            semantic_is_integer_type_name(left_type)
+        { right_type = left_type.clone() }
+        if node.op == "=" {
+            return if left_type == right_type { left_type.clone() } else { "" }
+        }
+        if node.op == "&&" || node.op == "||" {
+            return if left_type == "bool" && right_type == "bool" { "bool" } else { "" }
+        }
+        if node.op == "==" || node.op == "!=" || node.op == "<" || node.op == "<=" ||
+            node.op == ">" || node.op == ">="
+        {
+            if left_type != "" && left_type == right_type { return "bool" }
+            return ""
+        }
+        if node.op == "<<" || node.op == ">>" {
+            if semantic_is_integer_type_name(left_type) &&
+                (semantic_is_integer_type_name(right_type) || right_type == "")
+            { return left_type.clone() }
+            return ""
+        }
+        if node.op == "+" || node.op == "-" || node.op == "*" || node.op == "/" ||
+            node.op == "%" || node.op == "^" || node.op == "&" || node.op == "|"
+        {
+            if left_type != "" && left_type == right_type { return left_type.clone() }
+            return ""
+        }
+        return ""
+    }
+    if node.kind is .If && (node.children.len() == 2u64 || node.children.len() == 3u64) {
+        if semantic_inferred_expression_type(ast, model, node.children[0]) != "bool" {
+            return ""
+        }
+        if node.children.len() != 3u64 { return "" }
+        let then_type = semantic_inferred_expression_type(ast, model, node.children[1])
+        let else_type = semantic_inferred_expression_type(ast, model, node.children[2])
+        return if then_type != "" && then_type == else_type { then_type } else { "" }
+    }
+    if node.kind is .Block && node.children.len() > 0u64 {
+        return semantic_inferred_expression_type(ast, model, node.children[node.children.len() - 1u64])
+    }
+    if node.kind is .Return && node.children.len() == 1u64 {
+        return semantic_inferred_expression_type(ast, model, node.children[0])
+    }
+    ""
+}
+
+
+
+test "semantic resolution selects the latest visible binding in one lexical scope" {
+    let ast = parse_ast("priv fn shadow(input: u64) -> u64 { let current = input\n let current = current + 1u64\n current }")?
+    let model = analyze_ast(ast)
+    let declarations: Vec<u64> = []
+    let current_references: Vec<u64> = []
+    for node_id in 0..ast.nodes.len() {
+        let node = ast.nodes[node_id]
+        if node.kind is .Let && node.name == "current" { declarations.push(node_id) }
+        if node.kind is .Name && node.name == "current" { current_references.push(node_id) }
+    }
+    assert declarations.len() == 2u64
+    assert current_references.len() == 2u64
+    let first_symbol = for symbol in model.symbols {
+        if symbol.declaration == declarations[0] { break symbol.id }
+    } else { std.u64.MAX }
+    let second_symbol = for symbol in model.symbols {
+        if symbol.declaration == declarations[1] { break symbol.id }
+    } else { std.u64.MAX }
+    assert first_symbol != std.u64.MAX
+    assert second_symbol != std.u64.MAX
+    assert semantic_reference_for_node(model, current_references[0]) == first_symbol
+    assert semantic_reference_for_node(model, current_references[1]) == second_symbol
+}
+
+test "semantic inference resolves unannotated scalar locals and boolean expressions" {
+    let source = "priv fn compute(a: u64, b: u64, flag: bool) -> u64 { let first = a + b\n let second = if flag { first * 2u64 } else { first - 1u64 }\n second }\npriv fn choose(a: bool, b: bool) -> bool { let result = a && !b\n result }"
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let inferred_u64: u64 = 0
+    let inferred_bool: u64 = 0
+    for node_id in 0..ast.nodes.len() {
+        let node = ast.nodes[node_id]
+        if node.kind is .Let && node.name == "first" {
+            assert semantic_inferred_declaration_type(ast, model, node_id) == "u64"
+            inferred_u64 += 1
+        }
+        if node.kind is .Let && node.name == "second" {
+            assert semantic_inferred_declaration_type(ast, model, node_id) == "u64"
+            inferred_u64 += 1
+        }
+        if node.kind is .Let && node.name == "result" {
+            assert semantic_inferred_declaration_type(ast, model, node_id) == "bool"
+            inferred_bool += 1
+        }
+    }
+    assert inferred_u64 == 2u64
+    assert inferred_bool == 1u64
+    let contextual = parse_ast("priv fn add(a: u64) -> u64 { let result = a + 1\n result }")?
+    let contextual_model = analyze_ast(contextual)
+    let ambiguous = parse_ast("priv fn ambiguous() -> u64 { let result = 1\n result }")?
+    let ambiguous_model = analyze_ast(ambiguous)
+    let contextual_type: str = ""
+    let ambiguous_type: str = ""
+    for node_id in 0..contextual.nodes.len() {
+        if contextual.nodes[node_id].kind is .Let && contextual.nodes[node_id].name == "result" {
+            contextual_type = semantic_inferred_declaration_type(contextual, contextual_model, node_id)
+        }
+    }
+    for node_id in 0..ambiguous.nodes.len() {
+        if ambiguous.nodes[node_id].kind is .Let && ambiguous.nodes[node_id].name == "result" {
+            ambiguous_type = semantic_inferred_declaration_type(ambiguous, ambiguous_model, node_id)
+        }
+    }
+    assert contextual_type == "u64"
+    assert ambiguous_type == ""
+    let range_ast = parse_ast("priv fn sum(limit: u64) -> u64 { let total = 0u64\n for item in 0..limit { total = total + item }\n total }")?
+    let range_model = analyze_ast(range_ast)
+    let range_pattern: u64 = std.u64.MAX
+    for node_id in 0..range_ast.nodes.len() {
+        if range_ast.nodes[node_id].kind is .Pattern && range_ast.nodes[node_id].name == "item" {
+            range_pattern = node_id
+            break
+        }
+    }
+    assert range_pattern != std.u64.MAX
+    assert semantic_inferred_declaration_type(range_ast, range_model, range_pattern) == "u64"
+}
+
+test "semantic inference follows resolved scalar function calls" {
+    let source = "priv fn increment(value: u64) -> u64 { value + 1u64 }\npriv fn calculate(value: u64) -> u64 { let result = increment(value)\n result }"
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let found: bool = false
+    for node_id in 0..ast.nodes.len() {
+        let node = ast.nodes[node_id]
+        if node.kind is .Let && node.name == "result" {
+            assert semantic_inferred_declaration_type(ast, model, node_id) == "u64"
+            found = true
+        }
+    }
+    assert found
+}
+
+test "semantic call inference ignores closure arrows inside parameter types" {
+    let source = "priv fn apply(map: u64 -> u64, value: u64) -> bool { true }\npriv fn caller(map: u64 -> u64, value: u64) -> bool { let result = apply(map, value)\n result }"
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let inferred: str = ""
+    for node_id in 0..ast.nodes.len() {
+        if ast.nodes[node_id].kind is .Let && ast.nodes[node_id].name == "result" {
+            inferred = semantic_inferred_declaration_type(ast, model, node_id)
+        }
+    }
+    assert inferred == "bool"
+}
+
+test "semantic resolution isolates same-named functions by namespace section" {
+    let source = "namespace alpha\npriv fn choose() -> u64 { 1 }\npriv fn alpha_user() -> u64 { choose() }\nnamespace beta\npriv fn choose() -> u64 { 2 }\npriv fn beta_user() -> u64 { choose() }"
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let alpha_function = std.u64.MAX
+    let beta_function = std.u64.MAX
+    let beta_start: u64 = 0
+    for item_id in ast.nodes[ast.root].children {
+        let item = ast.nodes[item_id]
+        if item.kind is .Namespace && item.name == "beta" {
+            beta_start = item.span.lo
+            break
+        }
+    }
+    for symbol in model.symbols {
+        if symbol.kind is .Function && symbol.name == "choose" {
+            if symbol.span.lo < beta_start { alpha_function = symbol.id }
+            else { beta_function = symbol.id }
+        }
+    }
+    assert alpha_function != std.u64.MAX
+    assert beta_function != std.u64.MAX
+    let calls: Vec<u64> = []
+    for reference in model.references {
+        if ast.nodes[reference.node].name == "choose" { calls.push(reference.symbol) }
+    }
+    assert calls.len() == 2
+    assert calls[0] == alpha_function
+    assert calls[1] == beta_function
+}
+
+
+test "semantic model distinguishes constants and does not invent impl symbols" {
+    let source = "namespace sample\npriv const LIMIT: u64 = 9\ntype Count = u64\nstruct Record {}\nimpl Record { fn get(self) -> u64 { LIMIT } }"
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    let constant_id = std.u64.MAX
+    let record_types: u64 = 0
+    for symbol in model.symbols {
+        if symbol.name == "LIMIT" {
+            constant_id = symbol.id
+            assert symbol.kind is .Constant
+        }
+        if symbol.name == "Record" {
+            assert symbol.kind is .Type
+            record_types += 1
+        }
+        if symbol.name == "Count" { assert symbol.kind is .Type }
+        assert !(symbol.name == "Record" && symbol.kind is .Function)
+    }
+    assert constant_id != std.u64.MAX
+    assert record_types == 1
+    assert model.references.len() == 1
+    assert model.references[0].symbol == constant_id
+}
+
+test "semantic resolution leaves duplicate same-namespace globals ambiguous" {
+    let source = "namespace shared\npriv fn hidden() -> u64 { 1 }\npriv fn hidden() -> u64 { 2 }\npriv fn caller() -> u64 { hidden() }"
+    let ast = parse_ast(source)?
+    let model = analyze_ast(ast)
+    assert model.references.len() == 0
+    assert model.unresolved == 1
+}
+

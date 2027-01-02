@@ -1,5 +1,6 @@
 namespace fibrin.modules.vm
 
+// hoooolllyyyy fuck bro
 pub fn vm_opcode_load_param() -> u64 { 0 }
 pub fn vm_opcode_load_const() -> u64 { 1 }
 pub fn vm_opcode_load_local() -> u64 { 2 }
@@ -48,8 +49,6 @@ pub fn vm_opcode_update_signed_sub() -> u64 { 44 }
 pub fn vm_opcode_update_signed_mul() -> u64 { 45 }
 pub fn vm_opcode_update_signed_div() -> u64 { 46 }
 pub fn vm_opcode_update_signed_rem() -> u64 { 47 }
-// Validates a previously computed scalar register against a declared integer width.
-// a = register, b = width in bits, c = 1 for signed and 0 for unsigned.
 pub fn vm_opcode_check_width() -> u64 { 48 }
 pub fn vm_opcode_count() -> u64 { 49 }
 

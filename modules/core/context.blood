@@ -1,0 +1,6 @@
+namespace fibrin
+
+pub struct CoreContext {
+    pub source_revision: u64
+    pub analysis_revision: u64
+}

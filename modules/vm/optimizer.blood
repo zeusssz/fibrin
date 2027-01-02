@@ -1,0 +1,198 @@
+namespace fibrin
+
+priv struct VmBasicBlock {
+    priv start: u64
+    priv end: u64
+    priv rank: u64
+}
+
+priv fn vm_reorder_program_blocks(
+    mut program: VmProgram,
+    seed: u64,
+) -> str {
+    let instruction_count = program.instructions.len()
+    if instruction_count < 3u64 { return "" }
+
+    let leaders = Vec.filled<bool>(instruction_count, false)
+    leaders[0u64] = true
+    for pc in 0u64..instruction_count {
+        let instruction = program.instructions[pc]
+        if instruction.opcode == fibrin.modules.vm.vm_opcode_jump() {
+            if instruction.a < instruction_count { leaders[instruction.a] = true }
+            if pc + 1u64 < instruction_count { leaders[pc + 1u64] = true }
+        } else if instruction.opcode == fibrin.modules.vm.vm_opcode_jump_false() {
+            if instruction.b < instruction_count { leaders[instruction.b] = true }
+            if pc + 1u64 < instruction_count { leaders[pc + 1u64] = true }
+        } else if instruction.opcode == fibrin.modules.vm.vm_opcode_return() {
+            if pc + 1u64 < instruction_count { leaders[pc + 1u64] = true }
+        }
+    }
+
+    let blocks: Vec<VmBasicBlock> = []
+    let block_starts: Vec<u64> = []
+    for pc in 0u64..instruction_count {
+        if leaders[pc] { block_starts.push(pc) }
+    }
+    if block_starts.len() < 3u64 { return "" }
+    for block_index in 0u64..block_starts.len() {
+        let start = block_starts[block_index]
+        let end = if block_index + 1u64 < block_starts.len() {
+            block_starts[block_index + 1u64]
+        } else {
+            instruction_count
+        }
+        let rank = if block_index == 0u64 {
+            0u64
+        } else {
+            vm_seed_fold(
+                seed ^ start,
+                2147483646u64,
+                48271u64,
+                69621u64,
+            )
+        }
+        blocks.push(VmBasicBlock { start, end, rank })
+    }
+    let order: Vec<u64> = []
+    for block_index in 0u64..blocks.len() { order.push(block_index) }
+    for left in 1u64..order.len() {
+        let best_index = left
+        for candidate in left + 1u64..order.len() {
+            if blocks[order[candidate]].rank < blocks[order[best_index]].rank {
+                best_index = candidate
+            }
+        }
+        if best_index != left {
+            let temporary = order[left]
+            order[left] = order[best_index]
+            order[best_index] = temporary
+        }
+    }
+
+    let old_to_new = Vec.filled<u64>(instruction_count, std.u64.MAX)
+    let reordered: Vec<VmInstruction> = []
+    for ordered_index in order {
+        let block = blocks[ordered_index]
+        for old_pc in block.start..block.end {
+            old_to_new[old_pc] = reordered.len()
+            reordered.push(program.instructions[old_pc])
+        }
+
+        let last_opcode = program.instructions[block.end - 1u64].opcode
+        if last_opcode != fibrin.modules.vm.vm_opcode_jump() &&
+            last_opcode != fibrin.modules.vm.vm_opcode_return()
+        {
+            if block.end >= instruction_count {
+                return "CFG reordering found a block that falls off bytecode"
+            }
+            reordered.push(VmInstruction {
+                opcode: fibrin.modules.vm.vm_opcode_jump(),
+                a: block.end,
+                b: 0u64,
+                c: 0u64,
+            })
+        }
+    }
+    for new_pc in 0u64..reordered.len() {
+        let instruction = reordered[new_pc]
+        if instruction.opcode == fibrin.modules.vm.vm_opcode_jump() {
+            if instruction.a >= instruction_count || old_to_new[instruction.a] == std.u64.MAX {
+                return "CFG reordering found an invalid unconditional destination"
+            }
+            reordered[new_pc].a = old_to_new[instruction.a]
+        } else if instruction.opcode == fibrin.modules.vm.vm_opcode_jump_false() {
+            if instruction.b >= instruction_count || old_to_new[instruction.b] == std.u64.MAX {
+                return "CFG reordering found an invalid conditional destination"
+            }
+            reordered[new_pc].b = old_to_new[instruction.b]
+        }
+    }
+
+    program.instructions = reordered
+    ""
+}
+
+priv fn vm_prepare_program(
+    ast: Ast,
+    model: SemanticModel,
+    function: u64,
+    body: u64,
+) -> VmProgram {
+    let program = VmProgram {
+        instructions: [],
+        symbol_registers: Vec.filled(model.symbols.len(), std.u64.MAX),
+        register_count: 0,
+        reason: "",
+        inline_stack: [function],
+    }
+    for symbol in model.symbols {
+        if !(symbol.kind is .Parameter) && !(symbol.kind is .Local) &&
+            !(symbol.kind is .Pattern)
+        { continue }
+        if ast_enclosing_function(ast, symbol.declaration) != function { continue }
+        let ty = vm_inferred_declaration_type(ast, model, symbol.declaration)
+        let supported_pattern = symbol.kind is .Pattern &&
+            vm_for_pattern_type(ast, model, symbol.declaration) != ""
+        let width = if symbol.kind is .Parameter {
+            vm_parameter_width(ast, function, symbol.declaration)
+        } else { 1u64 }
+        if (!vm_scalar_type(ty) && !supported_pattern &&
+            vm_unit_enum_declaration(ast, function, ty) == std.u64.MAX && width == 0u64) ||
+            (symbol.kind is .Local && !vm_scalar_type(ty) &&
+                vm_unit_enum_declaration(ast, function, ty) == std.u64.MAX)
+        {
+            program.reason = "all local storage must be bool or a supported fixed-width integer; parameters must use supported scalar or flattened aggregate layouts"
+            continue
+        }
+        let base_register = vm_new_register(mut program)
+        program.symbol_registers[symbol.id] = base_register
+        for slot in 1u64..width { let _ = vm_new_register(mut program) }
+    }
+    let parameter_index: u64 = 0u64
+    for child in ast.nodes[function].children {
+        if !(ast.nodes[child].kind is .Parameter) { continue }
+        let symbol = for candidate in model.symbols {
+            if candidate.declaration == child { break candidate.id }
+        } else { std.u64.MAX }
+        if symbol == std.u64.MAX || program.symbol_registers[symbol] == std.u64.MAX {
+            program.reason = "parameter declaration has no VM register"
+            continue
+        }
+        let width = vm_parameter_width(ast, function, child)
+        for slot in 0u64..width {
+            let destination = program.symbol_registers[symbol] + slot
+            let _ = vm_emit(
+                mut program,
+                fibrin.modules.vm.vm_opcode_load_param(),
+                destination,
+                parameter_index + slot,
+                0u64,
+            )
+            if width == 1u64 {
+                vm_emit_integer_width_check(
+                    mut program,
+                    destination,
+                    vm_declaration_type(ast, child),
+                )
+            }
+        }
+        parameter_index += width
+    }
+    let body_children = ast.nodes[body].children
+    if body_children.len() == 0 {
+        program.reason = "function body is empty"
+        return program
+    }
+    for i in 0..body_children.len() - 1 {
+        vm_compile_statement(ast, model, mut program, body_children[i])
+    }
+    let final_node = body_children[body_children.len() - 1]
+    if !(ast.nodes[final_node].kind is .Return) {
+        let result = vm_compile_expression(ast, model, mut program, final_node)
+        let _ = vm_emit(mut program, fibrin.modules.vm.vm_opcode_return(), result, 0, 0)
+    } else {
+        let _ = vm_compile_expression(ast, model, mut program, final_node)
+    }
+    program
+}
+

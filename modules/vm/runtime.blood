@@ -198,14 +198,12 @@ priv fn vm_runtime_source(
         "let ${stream_first}: u64 = ((${stream_position_component} * ${stream_stride_component}) + ${stream_key_component}) % modulus\n    let ${stream_second}: u64 = ((((${stream_first} * ${stream_first}) % modulus) + ((${stream_position_component} * ${stream_key_component}) % modulus)) + ((${stream_stride_component} * ${stream_stride_component}) % modulus)) % modulus\n    ((((${stream_second} * ${stream_second}) % modulus) + (${stream_position_component} ^ ${stream_stride_component})) + ${stream_key_component}) % modulus"
     }
     let stream_helper_source = "priv fn ${stream_helper_name}(${stream_key_name}: u64, ${stream_stride_name}: u64, ${stream_position_name}: u64) -> u64 {\n    let modulus: u64 = 2147483647u64\n    let ${stream_position_component}: u64 = ${stream_position_name} % modulus\n    let ${stream_stride_component}: u64 = ${stream_stride_name} % modulus\n    let ${stream_key_component}: u64 = ${stream_key_name} % modulus\n    ${stream_mix}\n}\n"
-    // This is a generated identifier for a typed parameter, not a numeric literal.
     let expected_words = expected_word_count_name.clone()
     let expected_encoded_chars = "((${expected_word_count_name} * 64u64 + 5u64) / 6u64)"
     let modulus = 2147483647u64
     let runtime_key = vm_seed_fold(seed, modulus, 48271u64, 69621u64)
     let runtime_stride = vm_stream_stride(seed)
     let runtime_mapping = vm_opcode_mapping_text(seed, dispatch_order)
-    // Size-scale the instruction budget without allowing the multiplication to overflow.
     let decode_source = "    if ${expected_word_count_name} == 0u64 || ${expected_word_count_name} > 8000000u64 { assert(false) }\n    if ${encoded_name}.len() != ${expected_encoded_chars} || ${encoded_name}.len() % 4u64 == 1u64 { assert(false) }\n    let ${code_name}: Vec<u64> = []\n    let ${decode_acc_name}: u64 = 0u64\n    let ${decode_bits_name}: u64 = 0u64\n    let ${decode_word_name}: u64 = 0u64\n    let ${decode_byte_count_name}: u64 = 0u64\n    for ${decode_index_name} in 0..${encoded_name}.len() {\n        let ${decode_char_name} = ${encoded_name}.byte(${decode_index_name})\n        let ${decode_digit_name}: u64 = if ${decode_char_name} >= 'A' && ${decode_char_name} <= 'Z' { ${decode_char_name}.to_u64() - 65u64 }\n            else if ${decode_char_name} >= 'a' && ${decode_char_name} <= 'z' { ${decode_char_name}.to_u64() - 71u64 }\n            else if ${decode_char_name} >= '0' && ${decode_char_name} <= '9' { ${decode_char_name}.to_u64() + 4u64 }\n            else if ${decode_char_name} == '-' { 62u64 }\n            else if ${decode_char_name} == '_' { 63u64 }\n            else { assert(false); 0u64 }\n        ${decode_acc_name} = (${decode_acc_name} << 6u64) | ${decode_digit_name}\n        ${decode_bits_name} += 6u64\n        if ${decode_bits_name} >= 8u64 {\n            ${decode_bits_name} -= 8u64\n            let ${decode_byte_name}: u64 = (${decode_acc_name} >> ${decode_bits_name}) & 255u64\n            ${decode_word_name} = ${decode_word_name} | (${decode_byte_name} << (${decode_byte_count_name} * 8u64))\n            ${decode_byte_count_name} += 1u64\n            ${decode_acc_name} = ${decode_acc_name} & ((1u64 << ${decode_bits_name}) - 1u64)\n            if ${decode_byte_count_name} == 8u64 {\n                ${code_name}.push(${decode_word_name})\n                ${decode_word_name} = 0u64\n                ${decode_byte_count_name} = 0u64\n            }\n        }\n    }\n    if ${decode_byte_count_name} != 0u64 || ${decode_acc_name} != 0u64 || (${decode_bits_name} != 0u64 && ${decode_bits_name} != 2u64 && ${decode_bits_name} != 4u64) { assert(false) }\n    if ${code_name}.len() != ${expected_words} { assert(false) }\n"
     let prefix = if module_name == "" { "" } else { "\nnamespace ${module_name}\n" }
     let source = "${prefix}\n${stream_helper_source}\npub fn ${helper_name}(${encoded_name}: view str, ${args_name}: [u64], ${count_name}: u64, ${expected_word_count_name}: u64) -> u64 {\n    let ${key_name}: u64 = ${runtime_key}u64\n    let ${stride_name}: u64 = ${runtime_stride}u64\n    let ${mapping_name}: [u64] = ${runtime_mapping}\n${decode_source}    if ${count_name} == 0u64 || ${count_name} > 65536u64 || ${code_name}.len() < ${record_width}u64 || ${code_name}.len() % ${record_width}u64 != 0u64 || ${mapping_name}.len() != ${dispatch_order.len()}u64 { assert(false) }\n    let ${instruction_count_name}: u64 = ${code_name}.len() / ${record_width}u64\n    if ${instruction_count_name} == 0u64 || ${instruction_count_name} > 1000000u64 { assert(false) }\n    let ${step_limit_name}: u64 = if ${instruction_count_name} > 1510u64 { 100000000u64 } else { 1000000u64 + ${instruction_count_name} * 65536u64 }\n    let ${step_count_name}: u64 = 0u64\n    let ${registers_name}: Vec<u64> = Vec.filled(${count_name}, 0u64)\n    let ${initialized_name}: Vec<bool> = Vec.filled<bool>(${count_name}, false)\n    let ${pc_name}: u64 = 0u64\n    loop {\n        if ${step_count_name} >= ${step_limit_name} { assert(false) }\n        ${step_count_name} += 1u64\n        if ${pc_name} >= ${instruction_count_name} { assert(false) }\n        let ${word_base_name}: u64 = ${pc_name} * ${record_width}u64\n        ${decoy_checks}        let ${opcode_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[0]}u64)\n        let ${first_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[1]}u64)\n        let ${second_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[2]}u64)\n        let ${third_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[3]}u64)\n        let ${next_key_name}: u64 = ${stream_helper_name}(${key_name}, ${stride_name}, ${word_base_name} + ${record_layout[4]}u64)\n        let ${opcode_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[0]}u64] ^ ${opcode_key_name}\n        let ${first_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[1]}u64] ^ ${first_key_name}\n        let ${second_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[2]}u64] ^ ${second_key_name}\n        let ${third_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[3]}u64] ^ ${third_key_name}\n        let ${next_name}: u64 = ${code_name}[${word_base_name} + ${record_layout[4]}u64] ^ ${next_key_name}\n        if ${next_name} >= ${code_name}.len() / ${record_width}u64 { assert(false) }\n"
@@ -257,4 +255,431 @@ priv fn vm_runtime_source(
     source
 }
 
+priv fn vm_execute_encoded_program(
+    program: VmProgram,
+    arguments: [u64],
+    step_limit: u64,
+    seed: u64,
+) -> VmExecution {
+    let instruction_count = program.instructions.len()
+    let words = vm_encode_words(program, seed)
+    let decoded = vm_decode_words(
+        words.view_of(),
+        instruction_count,
+        program.register_count,
+        seed,
+    )
+    if decoded.reason != "" || vm_verify_program(decoded, arguments.len()) != "" {
+        return VmExecution { value: 0u64, returned: false, valid: false, steps: 0u64 }
+    }
+    let modulus = 2147483647u64
+    let key = vm_seed_fold(seed, modulus, 48271u64, 69621u64)
+    let stride = vm_stream_stride(seed)
+    let opcode_mapping = vm_opcode_permutation(seed)
+    let record_width = vm_record_width(seed)
+    let layout = vm_record_layout(seed)
+    let registers = Vec.filled<u64>(program.register_count, 0u64)
+    let pc: u64 = 0u64
+    let steps: u64 = 0u64
+    while pc < instruction_count && steps < step_limit {
+        steps += 1u64
+        let word = pc * record_width
+        let opcode_position = word + layout[0]
+        let opcode_word = words[opcode_position] ^ vm_stream_key(key, stride, opcode_position)
+        let opcode = vm_opcode_decode(opcode_word, opcode_mapping.view_of())
+        if opcode >= fibrin.modules.vm.vm_opcode_count() {
+            return VmExecution { value: 0u64, returned: false, valid: false, steps }
+        }
+        let first_position = word + layout[1]
+        let second_position = word + layout[2]
+        let third_position = word + layout[3]
+        let next_position = word + layout[4]
+        let first = words[first_position] ^ vm_stream_key(key, stride, first_position)
+        let second = words[second_position] ^ vm_stream_key(key, stride, second_position)
+        let third = words[third_position] ^ vm_stream_key(key, stride, third_position)
+        let next = words[next_position] ^ vm_stream_key(key, stride, next_position)
+        if next >= instruction_count {
+            return VmExecution { value: 0u64, returned: false, valid: false, steps }
+        }
+        if vm_register_operand(opcode, 0u64) && first >= program.register_count {
+            return VmExecution { value: 0u64, returned: false, valid: false, steps }
+        }
+        if vm_register_operand(opcode, 1u64) && second >= program.register_count {
+            return VmExecution { value: 0u64, returned: false, valid: false, steps }
+        }
+        if vm_register_operand(opcode, 2u64) && third >= program.register_count {
+            return VmExecution { value: 0u64, returned: false, valid: false, steps }
+        }
+        if opcode == fibrin.modules.vm.vm_opcode_load_param() {
+            if second >= arguments.len() { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = arguments[second]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_load_const() {
+            registers[first] = second
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_load_local() || opcode == fibrin.modules.vm.vm_opcode_store_local() {
+            registers[first] = registers[second]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_add() {
+            registers[first] = registers[second] + registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_sub() {
+            registers[first] = registers[second] - registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_mul() {
+            registers[first] = registers[second] * registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_div() {
+            if registers[third] == 0u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = registers[second] / registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_rem() {
+            if registers[third] == 0u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = registers[second] % registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_bit_xor() {
+            registers[first] = registers[second] ^ registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_bit_and() {
+            registers[first] = registers[second] & registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_bit_or() {
+            registers[first] = registers[second] | registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_shift_left() {
+            if registers[third] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = registers[second] << registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_shift_right() {
+            if registers[third] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = registers[second] >> registers[third]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_add() {
+            registers[first] = (registers[second].to_i64() + registers[third].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_sub() {
+            registers[first] = (registers[second].to_i64() - registers[third].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_mul() {
+            registers[first] = (registers[second].to_i64() * registers[third].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_div() {
+            if registers[third].to_i64() == 0i64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = (registers[second].to_i64() / registers[third].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_rem() {
+            if registers[third].to_i64() == 0i64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = (registers[second].to_i64() % registers[third].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_lt() {
+            registers[first] = if registers[second].to_i64() < registers[third].to_i64() { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_le() {
+            registers[first] = if registers[second].to_i64() <= registers[third].to_i64() { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_gt() {
+            registers[first] = if registers[second].to_i64() > registers[third].to_i64() { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_ge() {
+            registers[first] = if registers[second].to_i64() >= registers[third].to_i64() { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_neg() {
+            registers[first] = (-registers[second].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_check_width() {
+            if (second != 8u64 && second != 16u64 && second != 32u64) || third > 1u64 {
+                return VmExecution { value: 0u64, returned: false, valid: false, steps }
+            }
+            if third == 0u64 {
+                if registers[first] >= (1u64 << second) {
+                    return VmExecution { value: 0u64, returned: false, valid: false, steps }
+                }
+            } else {
+                let bound = (1u64 << (second - 1u64)).to_i64()
+                let signed_value = registers[first].to_i64()
+                if signed_value < -bound || signed_value >= bound {
+                    return VmExecution { value: 0u64, returned: false, valid: false, steps }
+                }
+            }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_shift_right() {
+            if registers[third] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = (registers[second].to_i64() >> registers[third].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_shift_left() {
+            if registers[third] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = (registers[second].to_i64() << registers[third].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_add() {
+            registers[first] = registers[first] + registers[second]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_sub() {
+            registers[first] = registers[first] - registers[second]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_mul() {
+            registers[first] = registers[first] * registers[second]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_div() {
+            if registers[second] == 0u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = registers[first] / registers[second]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_rem() {
+            if registers[second] == 0u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = registers[first] % registers[second]
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_add() {
+            registers[first] = (registers[first].to_i64() + registers[second].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_sub() {
+            registers[first] = (registers[first].to_i64() - registers[second].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_mul() {
+            registers[first] = (registers[first].to_i64() * registers[second].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_div() {
+            if registers[second].to_i64() == 0i64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = (registers[first].to_i64() / registers[second].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_rem() {
+            if registers[second].to_i64() == 0i64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[first] = (registers[first].to_i64() % registers[second].to_i64()).to_u64()
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_eq() {
+            registers[first] = if registers[second] == registers[third] { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_ne() {
+            registers[first] = if registers[second] != registers[third] { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_lt() {
+            registers[first] = if registers[second] < registers[third] { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_le() {
+            registers[first] = if registers[second] <= registers[third] { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_gt() {
+            registers[first] = if registers[second] > registers[third] { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_ge() {
+            registers[first] = if registers[second] >= registers[third] { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_and() {
+            registers[first] = if registers[second] != 0u64 && registers[third] != 0u64 { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_or() {
+            registers[first] = if registers[second] != 0u64 || registers[third] != 0u64 { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_not() {
+            registers[first] = if registers[second] == 0u64 { 1u64 } else { 0u64 }
+            pc = next
+        } else if opcode == fibrin.modules.vm.vm_opcode_jump_false() {
+            if second >= instruction_count { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            pc = if registers[first] == 0u64 { second } else { next }
+        } else if opcode == fibrin.modules.vm.vm_opcode_jump() {
+            if first >= instruction_count { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            pc = first
+        } else if opcode == fibrin.modules.vm.vm_opcode_return() {
+            return VmExecution { value: registers[first], returned: true, valid: true, steps }
+        } else {
+            return VmExecution { value: 0u64, returned: false, valid: false, steps }
+        }
+    }
+    VmExecution { value: 0u64, returned: false, valid: false, steps }
+}
 
+priv fn vm_execute_program(
+    program: VmProgram,
+    arguments: [u64],
+    step_limit: u64,
+) -> VmExecution {
+    if program.instructions.len() == 0u64 || program.register_count == 0u64 {
+        return VmExecution { value: 0u64, returned: false, valid: false, steps: 0u64 }
+    }
+    let verification = vm_verify_program(program, arguments.len())
+    if verification != "" {
+        return VmExecution { value: 0u64, returned: false, valid: false, steps: 0u64 }
+    }
+    let registers = Vec.filled<u64>(program.register_count, 0u64)
+    let pc: u64 = 0u64
+    let steps: u64 = 0u64
+    while pc < program.instructions.len() && steps < step_limit {
+        steps += 1u64
+        let instruction = program.instructions[pc]
+        let opcode = instruction.opcode
+        if opcode == fibrin.modules.vm.vm_opcode_load_param() {
+            registers[instruction.a] = arguments[instruction.b]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_load_const() {
+            registers[instruction.a] = instruction.b
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_load_local() || opcode == fibrin.modules.vm.vm_opcode_store_local() {
+            registers[instruction.a] = registers[instruction.b]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_add() {
+            registers[instruction.a] = registers[instruction.b] + registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_sub() {
+            registers[instruction.a] = registers[instruction.b] - registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_mul() {
+            registers[instruction.a] = registers[instruction.b] * registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_div() {
+            if registers[instruction.c] == 0u64 {
+                return VmExecution { value: 0u64, returned: false, valid: false, steps }
+            }
+            registers[instruction.a] = registers[instruction.b] / registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_rem() {
+            if registers[instruction.c] == 0u64 {
+                return VmExecution { value: 0u64, returned: false, valid: false, steps }
+            }
+            registers[instruction.a] = registers[instruction.b] % registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_bit_xor() {
+            registers[instruction.a] = registers[instruction.b] ^ registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_bit_and() {
+            registers[instruction.a] = registers[instruction.b] & registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_bit_or() {
+            registers[instruction.a] = registers[instruction.b] | registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_shift_left() {
+            if registers[instruction.c] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = registers[instruction.b] << registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_shift_right() {
+            if registers[instruction.c] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = registers[instruction.b] >> registers[instruction.c]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_add() {
+            registers[instruction.a] = (registers[instruction.b].to_i64() + registers[instruction.c].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_sub() {
+            registers[instruction.a] = (registers[instruction.b].to_i64() - registers[instruction.c].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_mul() {
+            registers[instruction.a] = (registers[instruction.b].to_i64() * registers[instruction.c].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_div() {
+            if registers[instruction.c].to_i64() == 0i64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = (registers[instruction.b].to_i64() / registers[instruction.c].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_rem() {
+            if registers[instruction.c].to_i64() == 0i64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = (registers[instruction.b].to_i64() % registers[instruction.c].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_lt() {
+            registers[instruction.a] = if registers[instruction.b].to_i64() < registers[instruction.c].to_i64() { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_le() {
+            registers[instruction.a] = if registers[instruction.b].to_i64() <= registers[instruction.c].to_i64() { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_gt() {
+            registers[instruction.a] = if registers[instruction.b].to_i64() > registers[instruction.c].to_i64() { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_ge() {
+            registers[instruction.a] = if registers[instruction.b].to_i64() >= registers[instruction.c].to_i64() { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_neg() {
+            registers[instruction.a] = (-registers[instruction.b].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_check_width() {
+            if instruction.c == 0u64 {
+                if registers[instruction.a] >= (1u64 << instruction.b) {
+                    return VmExecution { value: 0u64, returned: false, valid: false, steps }
+                }
+            } else {
+                let bound = (1u64 << (instruction.b - 1u64)).to_i64()
+                let signed_value = registers[instruction.a].to_i64()
+                if signed_value < -bound || signed_value >= bound {
+                    return VmExecution { value: 0u64, returned: false, valid: false, steps }
+                }
+            }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_shift_right() {
+            if registers[instruction.c] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = (registers[instruction.b].to_i64() >> registers[instruction.c].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_signed_shift_left() {
+            if registers[instruction.c] >= 64u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = (registers[instruction.b].to_i64() << registers[instruction.c].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_add() {
+            registers[instruction.a] = registers[instruction.a] + registers[instruction.b]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_sub() {
+            registers[instruction.a] = registers[instruction.a] - registers[instruction.b]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_mul() {
+            registers[instruction.a] = registers[instruction.a] * registers[instruction.b]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_div() {
+            if registers[instruction.b] == 0u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = registers[instruction.a] / registers[instruction.b]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_rem() {
+            if registers[instruction.b] == 0u64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = registers[instruction.a] % registers[instruction.b]
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_add() {
+            registers[instruction.a] = (registers[instruction.a].to_i64() + registers[instruction.b].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_sub() {
+            registers[instruction.a] = (registers[instruction.a].to_i64() - registers[instruction.b].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_mul() {
+            registers[instruction.a] = (registers[instruction.a].to_i64() * registers[instruction.b].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_div() {
+            if registers[instruction.b].to_i64() == 0i64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = (registers[instruction.a].to_i64() / registers[instruction.b].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_update_signed_rem() {
+            if registers[instruction.b].to_i64() == 0i64 { return VmExecution { value: 0u64, returned: false, valid: false, steps } }
+            registers[instruction.a] = (registers[instruction.a].to_i64() % registers[instruction.b].to_i64()).to_u64()
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_eq() {
+            registers[instruction.a] = if registers[instruction.b] == registers[instruction.c] { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_ne() {
+            registers[instruction.a] = if registers[instruction.b] != registers[instruction.c] { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_lt() {
+            registers[instruction.a] = if registers[instruction.b] < registers[instruction.c] { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_le() {
+            registers[instruction.a] = if registers[instruction.b] <= registers[instruction.c] { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_gt() {
+            registers[instruction.a] = if registers[instruction.b] > registers[instruction.c] { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_ge() {
+            registers[instruction.a] = if registers[instruction.b] >= registers[instruction.c] { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_and() {
+            registers[instruction.a] = if registers[instruction.b] != 0u64 && registers[instruction.c] != 0u64 { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_or() {
+            registers[instruction.a] = if registers[instruction.b] != 0u64 || registers[instruction.c] != 0u64 { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_not() {
+            registers[instruction.a] = if registers[instruction.b] == 0u64 { 1u64 } else { 0u64 }
+            pc += 1u64
+        } else if opcode == fibrin.modules.vm.vm_opcode_jump_false() {
+            pc = if registers[instruction.a] == 0u64 { instruction.b } else { pc + 1u64 }
+        } else if opcode == fibrin.modules.vm.vm_opcode_jump() {
+            pc = instruction.a
+        } else if opcode == fibrin.modules.vm.vm_opcode_return() {
+            return VmExecution {
+                value: registers[instruction.a],
+                returned: true,
+                valid: true,
+                steps,
+            }
+        } else {
+            return VmExecution { value: 0u64, returned: false, valid: false, steps }
+        }
+    }
+    VmExecution { value: 0u64, returned: false, valid: false, steps }
+}

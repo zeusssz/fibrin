@@ -21,11 +21,13 @@ priv struct VmProgram {
     priv symbol_registers: Vec<u64>
     priv register_count: u64
     priv reason: str
-    // The inline stack prevents recursive source calls from expanding forever.
-    // Acyclic private helper chains have no fixed depth or function-count cap.
     priv inline_stack: Vec<u64> = []
-    // Loop-local control-flow fixups are stacked so nested loops retain their
-    // own break/continue destinations during compilation and helper inlining.
     priv loop_contexts: Vec<VmLoopContext> = []
 }
 
+priv struct VmExecution {
+    priv value: u64
+    priv returned: bool
+    priv valid: bool
+    priv steps: u64
+}

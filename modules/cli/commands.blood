@@ -5,7 +5,7 @@ priv fn ast_file(path: str, tree: bool, symbols: bool) -> u8
     fails { std.sys.IoError, std.Malformed }
 {
     let source = std.sys.Fs.read_text(path)?
-    let ast = try { parse_ast(source)? } catch {
+    let ast = try { frontend_parse(source)? } catch {
         FrontendError { at, message, .. } => {
             std.sys.Stdio.eprintln("cannot parse input at byte ${at}: ${message}")
             return 1
