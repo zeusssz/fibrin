@@ -25,6 +25,8 @@ more stuff in the readme soon enough, for now this is it. license is there, use 
 
 
 Example:
+<details>
+<summary>Click to view <code>example-obfuscated.blood</code></summary>
 
 ```rust
 namespace fibrin_coverage.core
@@ -625,3 +627,5 @@ _=>assert(false),
 }
 }
 ```
+
+</details>
